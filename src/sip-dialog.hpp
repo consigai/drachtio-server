@@ -188,6 +188,10 @@ namespace drachtio {
 		TimerEventHandle getTimerH(void) { return m_timerH; }
 		void clearTimerH() { m_timerH = NULL;}
 
+		void setInviteIrq(nta_incoming_t* irq) { m_irqInvite = irq; }
+		nta_incoming_t* getInviteIrq() const { return m_irqInvite; }
+		void clearInviteIrq() { m_irqInvite = nullptr; }
+
 		void setRouteUri(std::string& routeUri) { m_routeUri = routeUri; }
 
 		bool getRouteUri(std::string& routeUri) {
@@ -217,6 +221,7 @@ namespace drachtio {
 		}
 
 		uint32_t getSeq(void) { return m_seq; }
+		void setSeq(uint32_t seq) { m_seq = seq; }
 		void clearSeq(void) {m_seq = 0;}
         
     void addIncomingRequestTransaction(std::string& txnId) {
@@ -229,14 +234,19 @@ namespace drachtio {
         return std::vector<std::string>(m_incomingRequestTransactionIds.begin(), m_incomingRequestTransactionIds.end());
     }
 
-    void setUpdateIrq(nta_incoming_t* irq) {
+    void setUpdateIrq(nta_incoming_t* irq, const std::string& transactionId) {
       m_irqUpdate = irq;
+      m_updateTransactionId = transactionId;
     }
     nta_incoming_t* getUpdateIrq(void) {
       return m_irqUpdate;
     }
+    const std::string& getUpdateTransactionId(void) {
+      return m_updateTransactionId;
+    }
     void clearUpdateIrq(void) {
       m_irqUpdate = NULL;
+      m_updateTransactionId.clear();
     }
 		
 	protected:
@@ -283,6 +293,10 @@ namespace drachtio {
 
     // for UPDATE we receive while the INVITE is in progress
     nta_incoming_t* m_irqUpdate;
+    std::string m_updateTransactionId;
+
+    // irq for the original INVITE, used to validate Timer G/H callbacks
+    nta_incoming_t* m_irqInvite = nullptr;
 
 		std::string 		m_routeUri;
 

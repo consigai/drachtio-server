@@ -360,8 +360,23 @@ namespace drachtio {
       string desc ;
       getTransportDescription( tp, desc ); 
 
+      /*
       if (0 == strcmp(tpn->tpn_proto, "udp") && mtu > 0) {
         tport_set_params(tp, TPTAG_MTU(mtu), TAG_END());   
+      }
+      */
+     // DH: there is little value on todays networks for preventatively
+     // switching protocols due to packet size.
+      tport_set_params(tp, TPTAG_MTU(65535), TAG_END());
+
+      if (0 == strcmp(tpn->tpn_proto, "udp")) {
+        unsigned int bufSize = theOneAndOnlyController->getConfig()->getUdpBufferSize();
+        if (0 == bufSize) bufSize = 4 * 1024 * 1024;  // default 4MB
+        tport_set_params(tp,
+          TPTAG_UDP_WMEM(bufSize),
+          TPTAG_UDP_RMEM(bufSize),
+          TAG_END());
+        DR_LOG(log_info) << "SipTransport::addTransports - set UDP send/recv buffer size to " << bufSize << " bytes";
       }
 
       mapTport2SipTransport::const_iterator it = m_mapTport2SipTransport.find(tp) ;
@@ -424,6 +439,7 @@ namespace drachtio {
     vector< pair<string,string> > vecParam ;
     string host = remoteHost ;
     string requestedProto = (NULL == proto ? "" : proto);
+    bool explicitTransport = false;
 
     if( parseSipUri(host, scheme, userpart, hostpart, port, vecParam) ) {
       host = hostpart ;
@@ -432,6 +448,7 @@ namespace drachtio {
     for (vector<pair<string, string> >::const_iterator it = vecParam.begin(); it != vecParam.end(); ++it) {
       if (0 == it->first.compare("transport")) {
         requestedProto = it->second;
+        explicitTransport = true;
         break;
       }
     }
@@ -501,11 +518,11 @@ namespace drachtio {
     }
 #endif
 
-    if (candidates.empty() && m_masterTransport->hasTportAndTpname()) {
+    if (candidates.empty() && !explicitTransport && m_masterTransport->hasTportAndTpname()) {
       m_masterTransport->getDescription(desc) ;
-      DR_LOG(log_debug) << "SipTransport::findAppropriateTransport: - returning master transport " << hex << m_masterTransport->getTport() << 
+      DR_LOG(log_debug) << "SipTransport::findAppropriateTransport: - returning master transport " << hex << m_masterTransport->getTport() <<
         " as we found no better matches: " << desc ;
-      return m_masterTransport ;      
+      return m_masterTransport ;
     }
     else if (candidates.empty()) {
       DR_LOG(log_info) << "SipTransport::findAppropriateTransport: - no transports found ";

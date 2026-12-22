@@ -28,6 +28,7 @@ THE SOFTWARE.
 
 #include <unordered_set>
 #include <unordered_map>
+#include <vector>
 #include <mutex>
 #include <thread>
 
@@ -115,13 +116,17 @@ namespace drachtio {
 
     bool route_request_inside_invite( const string& rawSipMsg, const SipMsgData_t& meta, nta_incoming_t* prack, sip_t const *sip, const string& transactionId, const string& dialogId  = "" ) ;
 
-    void onTimer( const boost::system::error_code& e, boost::asio::deadline_timer* t ) ;
-
     void logStorageCount(bool bDetail = false) ;
 
-    boost::asio::io_context& getIOService(void) { return m_ioservice ;}
+    void getDialogIds(std::vector<std::string>& ids) ;
+    void getNetTransactionIds(std::vector<std::string>& ids) ;
+
+    boost::asio::io_context& getIOContext(void) { return m_iocontext ;}
 
     std::shared_ptr<SipDialogController> getDialogController(void) ;
+
+    // re-read the admin port's TLS certificate and key; connections already open keep theirs
+    void reloadTlsFiles(void) ;
 
     //void sendSipMessageToClient( client_ptr client, const string& transactionId, const string& rawSipMsg, const SipMsgData_t& meta );
 
@@ -146,6 +151,7 @@ namespace drachtio {
     void accept_handler_tcp( client_ptr session, const boost::system::error_code& ec) ;
     void accept_handler_tls( client_ptr session, const boost::system::error_code& ec) ;
     void stop() ;
+    std::shared_ptr<boost::asio::ssl::context> makeTlsContext(void) ;
 
     client_ptr findClientForDialog_nolock( const string& dialogId ) ;
 
@@ -153,12 +159,13 @@ namespace drachtio {
     std::thread                 m_thread ;
     std::mutex                m_lock ;
 
-    boost::asio::io_context m_ioservice;
+    boost::asio::io_context m_iocontext;
     boost::asio::ip::tcp::endpoint  m_endpoint_tcp;
     boost::asio::ip::tcp::acceptor  m_acceptor_tcp ;
     boost::asio::ip::tcp::endpoint  m_endpoint_tls;
     boost::asio::ip::tcp::acceptor  m_acceptor_tls ;
-    boost::asio::ssl::context m_context;
+    std::shared_ptr<boost::asio::ssl::context> m_context;
+    string m_chainFile, m_certFile, m_keyFile, m_dhFile;
     unsigned int m_tcpPort, m_tlsPort;
 
     typedef std::unordered_set<client_ptr> set_of_clients ;

@@ -55,39 +55,64 @@ namespace drachtio {
         const string& chainFile, const string& certFile, const string& keyFile, const string& dhFile ) :
         m_pController( pController ),
         m_endpoint_tcp(boost::asio::ip::make_address(address.c_str()), tcpPort),
-        m_acceptor_tcp(m_ioservice, m_endpoint_tcp), 
+        m_acceptor_tcp(m_iocontext, m_endpoint_tcp), 
         m_endpoint_tls(boost::asio::ip::make_address(address.c_str()), tlsPort),
-        m_acceptor_tls(m_ioservice, m_endpoint_tls), 
-        m_context(boost::asio::ssl::context::sslv23),
+        m_acceptor_tls(m_iocontext, m_endpoint_tls), 
+        m_chainFile(chainFile), m_certFile(certFile), m_keyFile(keyFile), m_dhFile(dhFile),
         m_tcpPort(tcpPort), m_tlsPort(tlsPort) {
 
-        if (0 != tlsPort) {
-            m_context.set_options(
+        m_context = makeTlsContext();
+        DR_LOG(log_debug) << "ClientController::ClientController done setting tls options: ";
+    }
+
+    // throws boost::system::system_error if a file cannot be loaded or the key does not match the certificate
+    std::shared_ptr<boost::asio::ssl::context> ClientController::makeTlsContext() {
+        auto context = std::make_shared<boost::asio::ssl::context>(boost::asio::ssl::context::sslv23);
+
+        if (0 != m_tlsPort) {
+            context->set_options(
                 boost::asio::ssl::context::default_workarounds | 
                 boost::asio::ssl::context::no_sslv2 | 
                 boost::asio::ssl::context::single_dh_use
             );
             
-            if (!chainFile.empty()) {
-                DR_LOG(log_debug) << "ClientController::ClientController setting tls chain file: " << chainFile  ;
-                m_context.use_certificate_chain_file(chainFile.c_str());
-                if (!certFile.empty()) {
-                    DR_LOG(log_debug) << "ClientController::ClientController setting tls cert file: " << certFile  ;
-                    m_context.use_certificate_file(certFile.c_str(), boost::asio::ssl::context::pem);
+            if (!m_chainFile.empty()) {
+                DR_LOG(log_debug) << "ClientController::makeTlsContext setting tls chain file: " << m_chainFile  ;
+                context->use_certificate_chain_file(m_chainFile.c_str());
+                if (!m_certFile.empty()) {
+                    DR_LOG(log_debug) << "ClientController::makeTlsContext setting tls cert file: " << m_certFile  ;
+                    context->use_certificate_file(m_certFile.c_str(), boost::asio::ssl::context::pem);
                 }
             }
             else {
-                DR_LOG(log_debug) << "ClientController::ClientController setting tls chain file: " << certFile  ;
-                m_context.use_certificate_chain_file(certFile.c_str());
+                DR_LOG(log_debug) << "ClientController::makeTlsContext setting tls chain file: " << m_certFile  ;
+                context->use_certificate_chain_file(m_certFile.c_str());
             }
-            DR_LOG(log_debug) << "ClientController::ClientController setting tls dh file: " << dhFile  ;
-            m_context.use_tmp_dh_file(dhFile.c_str());
-            DR_LOG(log_debug) << "ClientController::ClientController setting tls private key file: " << keyFile  ;
-            m_context.use_private_key_file(keyFile.c_str(), boost::asio::ssl::context::pem);
+            DR_LOG(log_debug) << "ClientController::makeTlsContext setting tls dh file: " << m_dhFile  ;
+            context->use_tmp_dh_file(m_dhFile.c_str());
+            DR_LOG(log_debug) << "ClientController::makeTlsContext setting tls private key file: " << m_keyFile  ;
+            context->use_private_key_file(m_keyFile.c_str(), boost::asio::ssl::context::pem);
 
-            //m_context.set_verify_mode(boost::asio::ssl::verify_none);
+            //context->set_verify_mode(boost::asio::ssl::verify_none);
         }
-        DR_LOG(log_debug) << "ClientController::ClientController done setting tls options: ";
+        return context;
+    }
+
+    void ClientController::reloadTlsFiles() {
+        if (0 == m_tlsPort) return;
+
+        // on the io thread, which owns the tls acceptor; outbound connections may read m_context from elsewhere
+        boost::asio::post(m_iocontext, [self = shared_from_this()]() {
+            try {
+                std::atomic_store(&self->m_context, self->makeTlsContext());
+            } catch (const boost::system::system_error& e) {
+                DR_LOG(log_error) << "ClientController::reloadTlsFiles - keeping the old admin port certificate: " << e.what();
+                return;
+            }
+            // the pending accept was set up with the old context: start it again with the new one
+            self->m_acceptor_tls.cancel();
+            DR_LOG(log_notice) << "ClientController::reloadTlsFiles - reloaded the admin port tls certificate";
+        });
     }
 
     void ClientController::start() {
@@ -107,13 +132,13 @@ namespace drachtio {
         DR_LOG(log_debug) << "Client controller thread id: " << std::this_thread::get_id()  ;
          
         /* to make sure the event loop doesn't terminate when there is no work to do */
-        boost::asio::io_context::work work(m_ioservice);
+        auto work = boost::asio::make_work_guard(m_iocontext);
         
         for(;;) {
             
             try {
                 DR_LOG(log_notice) << "ClientController::threadFunc - ClientController: io_context run loop started (or restarted)"  ;
-                m_ioservice.run() ;
+                m_iocontext.run() ;
                 DR_LOG(log_notice) << "ClientController::threadFunc - ClientController: io_context run loop ended normally"  ;
                 break ;
             }
@@ -156,36 +181,50 @@ namespace drachtio {
 
 	void ClientController::start_accept_tcp() {
         DR_LOG(log_debug) << "ClientController::start_accept_tcp"   ;
-        Client<socket_t>* p = new Client<socket_t>(m_ioservice, *this);
+        Client<socket_t>* p = new Client<socket_t>(m_iocontext, *this);
 		client_ptr new_session(p) ;
 		m_acceptor_tcp.async_accept( p->socket(), std::bind(&ClientController::accept_handler_tcp, shared_from_this(), new_session, std::placeholders::_1));
     }
 	void ClientController::accept_handler_tcp( client_ptr session, const boost::system::error_code& ec) {
-        DR_LOG(log_debug) << "ClientController::accept_handler_tcp - got connection" ;       
-        if(!ec) session->start() ;
-        start_accept_tcp(); 
+        DR_LOG(log_debug) << "ClientController::accept_handler_tcp - got connection" ;
+        if (!ec) {
+            // a peer that reset before we got here makes start() throw; without the catch the accept is never re-armed
+            try {
+                session->start() ;
+            } catch (const std::exception& e) {
+                DR_LOG(log_warning) << "ClientController::accept_handler_tcp - client gone before start: " << e.what() ;
+            }
+        }
+        start_accept_tcp();
     }
 
 	void ClientController::start_accept_tls() {
         DR_LOG(log_debug) << "ClientController::start_accept_tls"   ;
-        Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>* p = new Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>(m_ioservice, m_context, *this);
+        Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>* p = new Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>(m_iocontext, *std::atomic_load(&m_context), *this);
 		client_ptr new_session(p) ;
 		m_acceptor_tls.async_accept( p->socket().lowest_layer(), std::bind(&ClientController::accept_handler_tls, shared_from_this(), new_session, std::placeholders::_1));
     }
 	void ClientController::accept_handler_tls( client_ptr session, const boost::system::error_code& ec) {
-        DR_LOG(log_debug) << "ClientController::accept_handler_tls - got connection" ;       
-        if(!ec) session->start() ;
-        start_accept_tls(); 
+        DR_LOG(log_debug) << "ClientController::accept_handler_tls - got connection" ;
+        if (!ec) {
+            // a peer that reset before we got here makes start() throw; without the catch the accept is never re-armed
+            try {
+                session->start() ;
+            } catch (const std::exception& e) {
+                DR_LOG(log_warning) << "ClientController::accept_handler_tls - client gone before start: " << e.what() ;
+            }
+        }
+        start_accept_tls();
     }
 
     void ClientController::makeOutboundConnection( const string& transactionId, const string& host, const string& port, const string& transport ) {
         if (0 == transport.compare("tls")) {
-            Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>* p =  new Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>( m_ioservice, m_context, *this, transactionId, host, port ) ;
+            Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>* p =  new Client<ssl_socket_t, ssl_socket_t::lowest_layer_type>( m_iocontext, *std::atomic_load(&m_context), *this, transactionId, host, port ) ;
             client_ptr new_session(p) ;
             p->async_connect() ;
         }
         else {
-            Client<socket_t>* p =  new Client<socket_t>( m_ioservice, *this, transactionId, host, port ) ;
+            Client<socket_t>* p =  new Client<socket_t>( m_iocontext, *this, transactionId, host, port ) ;
             client_ptr new_session(p) ;
             p->async_connect() ;
         }
@@ -252,9 +291,20 @@ namespace drachtio {
         /* round robin select a client that has registered for this request type (and, optionally, tag)*/
         std::lock_guard<std::mutex> l( m_lock ) ;
         client_ptr client ;
-        string matchId ;
-        pair<map_of_request_types::iterator,map_of_request_types::iterator> pair = m_request_types.equal_range(method_name) ;
-        unsigned int nPossibles = std::distance(pair.first, pair.second) ;
+
+        /* count the clients that can take this request, pruning any that have disconnected */
+        unsigned int nPossibles = 0 ;
+        pair<map_of_request_types::iterator,map_of_request_types::iterator> range = m_request_types.equal_range(method_name) ;
+        for( map_of_request_types::iterator it = range.first ; it != range.second ; ) {
+            client_ptr c = it->second.client() ;
+            if( !c ) {
+                DR_LOG(log_debug) << "ClientController::selectClientForRequestOutsideDialog - removing disconnected client while iterating"  ;
+                it = m_request_types.erase( it ) ;
+                continue ;
+            }
+            if( !tag || c->hasTag(tag) ) nPossibles++ ;
+            it++ ;
+        }
         if( 0 == nPossibles ) {
             if( 0 == method_name.find("cdr") ) {
                 DR_LOG(log_debug) << "No connected clients found to handle incoming " << method_name << " request"  ;
@@ -262,54 +312,28 @@ namespace drachtio {
             else {
                 DR_LOG(log_info) << "No connected clients found to handle incoming " << method_name << " request"  ;
             }
-           return client ;           
-        }
-
-        unsigned int nOffset = 0 ;
-        map_of_request_type_offsets::const_iterator itOffset = m_map_of_request_type_offsets.find(method_name) ;
-        if( m_map_of_request_type_offsets.end() != itOffset ) {
-            unsigned int i = itOffset->second;
-            if( i < nPossibles ) nOffset = i ;
-            else nOffset = 0;
-        }
-        DR_LOG(log_debug) << "ClientController::selectClientForRequestOutsideDialog - there are " << nPossibles << 
-            " possible clients, we are starting with offset " << nOffset  ;
-
-        m_map_of_request_type_offsets.erase(itOffset) ;
-        m_map_of_request_type_offsets.insert(map_of_request_type_offsets::value_type(method_name, nOffset + 1)) ;
-
-        unsigned int nTries = 0 ;
-        map_of_request_types::iterator it = pair.first ;
-        std::advance(it, nOffset) ;
-        do {
-            if (it == pair.second) it = pair.first;
-    
-            RequestSpecifier& spec = it->second ;
-            client = spec.client() ;
-            if (!client) {
-                DR_LOG(log_debug) << "ClientController::route_request_outside_dialog - Removing disconnected client while iterating"  ;
-                it = m_request_types.erase( it ) ;
-                //pair = m_request_types.equal_range(method_name) ;
-                //nOffset = 0 ;
-                //nPossibles = std::distance( pair.first, pair.second ) ;
-            }
-            else if (tag && !client->hasTag(tag)) {
-                DR_LOG(log_debug) << "ClientController::route_request_outside_dialog - client at offset " << nOffset << " does not support tag " << tag;
-                client = NULL;
-                it++;
-            }
-            else {
-                DR_LOG(log_debug) << "ClientController::route_request_outside_dialog - Selected client at offset " << nOffset  ;                
-            }
-            nPossibles--;
-        } while( !client && nPossibles > 0 ) ;
-
-        if( !client ) {
-            DR_LOG(log_info) << "ClientController::route_request_outside_dialog - No clients found to handle incoming " << method_name << " request"  ;
             return client ;
         }
- 
-        return client ;
+
+        /* The offset must count only the clients matching the tag, and be tracked per tag.  Indexing
+           into the full list and then scanning forward to the first tag match handed the leading
+           client of each tag group every offset that landed on another tag's clients - with 4
+           sbc-inbound and 4 sbc-outbound clients that was 5/8 of each tag's traffic. */
+        string offsetKey = tag ? method_name + ":" + tag : method_name ;
+        unsigned int nOffset = m_map_of_request_type_offsets[offsetKey] % nPossibles ;
+        m_map_of_request_type_offsets[offsetKey] = nOffset + 1 ;
+
+        DR_LOG(log_debug) << "ClientController::selectClientForRequestOutsideDialog - there are " << nPossibles <<
+            " possible clients for " << offsetKey << ", selecting offset " << nOffset  ;
+
+        range = m_request_types.equal_range(method_name) ;  // re-acquire: pruning may have erased range.first
+        for( map_of_request_types::iterator it = range.first ; it != range.second ; it++ ) {
+            client = it->second.client() ;
+            if( !client || (tag && !client->hasTag(tag)) ) continue ;
+            if( 0 == nOffset ) return client ;
+            nOffset-- ;
+        }
+        return client_ptr() ;
     }
     bool ClientController::route_ack_request_inside_dialog( const string& rawSipMsg, const SipMsgData_t& meta, nta_incoming_t* prack, 
         sip_t const *sip, const string& transactionId, const string& inviteTransactionId, const string& dialogId ) {
@@ -324,7 +348,7 @@ namespace drachtio {
         }
 
         void (BaseClient::*fn)(const string&, const string&, const string&, const SipMsgData_t&) = &BaseClient::sendSipMessageToClient;
-        m_ioservice.post( std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
+        boost::asio::post( m_iocontext, std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
 
         this->removeNetTransaction( inviteTransactionId ) ;
         DR_LOG(log_debug) << "ClientController::route_ack_request_inside_dialog - removed incoming invite transaction, map size is now: " << m_mapNetTransactions.size() << " request"  ;
@@ -346,7 +370,7 @@ namespace drachtio {
  
         DR_LOG(log_debug) << "ClientController::route_request_inside_invite - sending cancel prack or update to client"  ;
         void (BaseClient::*fn)(const string&, const string&, const string&, const SipMsgData_t&) = &BaseClient::sendSipMessageToClient;
-        m_ioservice.post( std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
+        boost::asio::post( m_iocontext, std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
 
         return true ;
     }
@@ -370,7 +394,7 @@ namespace drachtio {
         }
     
         if( !client ) {
-            DR_LOG(log_warning) << "ClientController::route_request_inside_dialog - client managing dialog has disconnected: " << dialogId  ;
+            DR_LOG(log_warning) << "ClientController::route_request_inside_dialog - unable to find client for dialog (may be invite-in-progress): " << dialogId  ;
             
             // if this is a BYE from the network, it ends the dialog 
             if( isBye || isFinalNotifyForSubscribe) {
@@ -381,7 +405,7 @@ namespace drachtio {
         if (string::npos == transactionId.find("unsolicited")) this->addNetTransaction( client, transactionId ) ;
  
         void (BaseClient::*fn)(const string&, const string&, const string&, const SipMsgData_t&) = &BaseClient::sendSipMessageToClient;
-        m_ioservice.post( std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
+        boost::asio::post( m_iocontext, std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
 
         // if this is a BYE from the network, it ends the dialog 
         if( isBye || isFinalNotifyForSubscribe) {
@@ -404,7 +428,7 @@ namespace drachtio {
         }
 
         void (BaseClient::*fn)(const string&, const string&, const string&, const SipMsgData_t&) = &BaseClient::sendSipMessageToClient;
-        m_ioservice.post( std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
+        boost::asio::post( m_iocontext, std::bind(fn, client, transactionId, dialogId, rawSipMsg, meta) ) ;
 
         string method_name = sip->sip_cseq->cs_method_name ;
         if( sip->sip_status->st_status >= 200 ) {
@@ -522,7 +546,7 @@ namespace drachtio {
         if( string::npos == additionalResponseData.find("|continue") ) {
             removeApiRequest( clientMsgId ) ;
         }
-        m_ioservice.post( std::bind(&BaseClient::sendApiResponseToClient, client, clientMsgId, responseText, additionalResponseData) ) ;
+        boost::asio::post( m_iocontext, std::bind(&BaseClient::sendApiResponseToClient, client, clientMsgId, responseText, additionalResponseData) ) ;
         return true ;                
     }
     
@@ -674,6 +698,17 @@ namespace drachtio {
         STATS_GAUGE_SET(STATS_GAUGE_CLIENT_APP_CONNECTIONS, m_clients.size())
 
     }
+    void ClientController::getDialogIds(std::vector<std::string>& ids) {
+        std::lock_guard<std::mutex> l( m_lock ) ;
+        ids.reserve(m_mapDialogs.size());
+        for (const auto& kv : m_mapDialogs) ids.push_back(kv.first);
+    }
+    void ClientController::getNetTransactionIds(std::vector<std::string>& ids) {
+        std::lock_guard<std::mutex> l( m_lock ) ;
+        ids.reserve(m_mapNetTransactions.size());
+        for (const auto& kv : m_mapNetTransactions) ids.push_back(kv.first);
+    }
+
     std::shared_ptr<SipDialogController> ClientController::getDialogController(void) {
         return m_pController->getDialogController();
     }
@@ -681,7 +716,7 @@ namespace drachtio {
     void ClientController::stop() {
         m_acceptor_tcp.cancel() ;
         m_acceptor_tls.cancel() ;
-        m_ioservice.stop() ;
+        m_iocontext.stop() ;
         m_thread.join() ;
     }
 

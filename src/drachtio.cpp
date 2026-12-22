@@ -64,6 +64,9 @@ namespace {
     unsigned int json_allocs = 0 ;
     unsigned int json_bytes = 0 ;
     std::mutex  json_lock ;
+
+    // RFC 3261 Section 25.1 token: 1*(alphanum / "-" / "." / "!" / "%" / "*" / "_" / "+" / "`" / "'" / "~")
+    const char* RFC3261_TOKEN_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890-._!%*+`'~";
 } ;
 
 namespace drachtio {
@@ -423,14 +426,22 @@ namespace drachtio {
         char const *comment = NULL;
         int rc ;
 
+        if( uri.length() >= MAX_SIP_URI_LEN ) return false ;
+
         // buf gets passed into sip_name_addr_d which puts NULs in various locations so the url_t members can point to their bits
-        s = strncpy( buf, uri.c_str(), 255 ) ;
+        s = strcpy( buf, uri.c_str() ) ;
 
         // first we decode the string
         rc = sip_name_addr_d(home, &s, &display, url, &params, &comment) ;
         if( rc < 0 ) {  
             // no go: if we can't decode it then we have an invalid input
             return false ;
+        }
+
+        // only a host of exactly 'localhost' is a placeholder, e.g. not 'localhost.example.com'
+        if( !url->url_host || 0 != strcasecmp( url->url_host, "localhost" ) ) {
+            if( params ) su_free(home, (void *) params) ;
+            return true ;
         }
 
         // now we repoint host and port
@@ -462,6 +473,7 @@ namespace drachtio {
 
         static bool initialized = false ;
         static vector< pair<string, string> > vecLocalUris ;
+        static string localDomain ;
 
         DR_LOG(log_debug) << "isLocalSipUri: checking to see if this is one of mine: " << requestUri ;
 
@@ -493,6 +505,14 @@ namespace drachtio {
             SipTransport::getAllExternalContacts(vecIps) ;
             for(vector< pair<string, string> >::const_iterator it = vecIps.begin(); it != vecIps.end(); ++it) {
                 vecLocalUris.push_back(*it) ;
+            }
+
+            // check for local domain env var
+            const char* envLocalDomain = std::getenv("DRACHTIO_LOCAL_DOMAIN");
+            if (envLocalDomain && strlen(envLocalDomain) > 0) {
+                localDomain = envLocalDomain;
+                std::transform(localDomain.begin(), localDomain.end(), localDomain.begin(), ::tolower);
+                DR_LOG(log_info) << "isLocalSipUri: will reject sends to domain " << localDomain << " and its subdomains";
             }
        }
 
@@ -538,6 +558,15 @@ namespace drachtio {
                 (url->url_port && 0 == port.compare(url->url_port)))
             ) {
                 return true ;
+            }
+        }
+        if (!localDomain.empty() && url->url_host) {
+            string host = url->url_host;
+            std::transform(host.begin(), host.end(), host.begin(), ::tolower);
+            string suffix = "." + localDomain;
+            if (host == localDomain || boost::algorithm::ends_with(host, suffix)) {
+                DR_LOG(log_info) << "isLocalSipUri: rejecting send to " << url->url_host << " - matches local domain " << localDomain;
+                return true;
             }
         }
         return false ;
@@ -698,7 +727,7 @@ namespace drachtio {
             else {
                 hdrName = (*it).substr(0,pos) ;
                 boost::trim( hdrName );
-                if( string::npos != hdrName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890-_") ) {
+                if( string::npos != hdrName.find_first_not_of(RFC3261_TOKEN_CHARS) ) {
                     bValid = false ;
                 }
                 else {
@@ -795,7 +824,7 @@ namespace drachtio {
             else {
                 hdrName = (*it).substr(0,pos) ;
                 boost::trim( hdrName );
-                if( string::npos != hdrName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890-_") ) {
+                if( string::npos != hdrName.find_first_not_of(RFC3261_TOKEN_CHARS) ) {
                     bValid = false ;
                 }
                 else {
@@ -826,7 +855,7 @@ namespace drachtio {
                 //well-known header
                 
                 //replace 'localhost' in certain headers with actual sip address:port
-                if( string::npos != hdrValue.find("@localhost") && (0 == hdr.compare("from") || 
+                if( string::npos != hdrValue.find("localhost") && (0 == hdr.compare("from") || 
                     0 == hdr.compare("contact") ||
                     0 == hdr.compare("to") ||
                     0 == hdr.compare("p_asserted_identity") ) ) {
@@ -993,8 +1022,8 @@ namespace drachtio {
  
         m_time.assign( time ) ;
         if( tport_is_udp(tport ) ) m_protocol = "udp" ;
+        else if( tport_has_tls( tport ) ) m_protocol = "tls" ;   // check tls before tcp: a TLS tport is also a TCP tport
         else if( tport_is_tcp( tport)  ) m_protocol = "tcp" ;
-        else if( tport_has_tls( tport ) ) m_protocol = "tls" ;
 
         tport_unref( tport ) ;
 
@@ -1015,8 +1044,8 @@ namespace drachtio {
         m_time.assign( time ) ;
 
         if( tport_is_udp(tport ) ) m_protocol = "udp" ;
+        else if( tport_has_tls( tport ) ) m_protocol = "tls" ;   // check tls before tcp: a TLS tport is also a TCP tport
         else if( tport_is_tcp( tport)  ) m_protocol = "tcp" ;
-        else if( tport_has_tls( tport ) ) m_protocol = "tls" ;
         else m_protocol = "unknown";
 
         init( msg ) ;

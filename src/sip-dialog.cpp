@@ -34,6 +34,15 @@ THE SOFTWARE.
 
 
 namespace {
+    string formatSipTime(sip_time_t t) {
+        time_t tt = (time_t)t;
+        struct tm tm;
+        gmtime_r(&tt, &tm);
+        char buf[32];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+        return string(buf);
+    }
+
     /* needed to be able to live in a boost unordered container */
     size_t hash_value( const drachtio::SipDialog& d) {
         std::size_t seed = 0;
@@ -143,9 +152,11 @@ namespace drachtio {
 
       m_transportAddress = tpn->tpn_host ;
       m_transportPort = tpn->tpn_port ;
-      m_protocol = tpn->tpn_proto ;      
+      m_protocol = tpn->tpn_proto ;
     }
     else {
+      /* no tport yet (DNS pending): describes our own local transport, not the peer -- but
+         m_tp is NULL too, so nothing keyed on the peer address can reach this */
       parseTransportDescription(transport, m_protocol, m_transportAddress, m_transportPort ) ;
     }
 
@@ -197,6 +208,15 @@ namespace drachtio {
 			delete m_ppSelf ;
 		}
 
+    if (m_leg) {
+      nta_leg_destroy( m_leg ) ;
+      m_leg = nullptr;
+    }
+    /**  DH: This code was causing issues with forked invites.
+     *   We could get two invites with same call-id but different tags
+     *   and thus two dialogs with same call-id trying to destroy the same leg.
+     *   It's not clear what the intent was hre since we always hold onto the leg.
+     
 		nta_leg_t *leg = nta_leg_by_call_id( theOneAndOnlyController->getAgent(), getCallId().c_str() );
         
     DR_LOG(log_debug) << "SipDialog::~SipDialog - I'm holding leg " << std::hex << (void *) m_leg <<
@@ -206,6 +226,7 @@ namespace drachtio {
 		if( leg ) {
 			nta_leg_destroy( leg ) ;
 		}
+    */
     if( NULL != m_tp ) {
       tport_unref( m_tp ) ;
     }
@@ -233,11 +254,14 @@ namespace drachtio {
 
 	std::ostream& operator<<(std::ostream& os, const SipDialog& dlg) {
     sip_time_t alive = sip_now() - dlg.m_tmArrival;
-    os << "dialogId:" << dlg.dialogId() << std::dec << 
-      " alive:" << alive << "s" << std::hex << 
-      " callid:" << dlg.getCallId() << 
-      " role:" << (dlg.getRole() == SipDialog::we_are_uac ? "UAC" : "UAS") << 
-      " leg:" << dlg.getNtaLeg() ;
+    os << "dialogId:" << dlg.dialogId() << std::dec <<
+      " alive:" << alive << "s" <<
+      " created:" << formatSipTime(dlg.m_tmArrival) <<
+      " callid:" << dlg.getCallId() <<
+      " role:" << (dlg.getRole() == SipDialog::we_are_uac ? "UAC" : "UAS") <<
+      " leg:" << std::hex << dlg.getNtaLeg() <<
+      " sessionTimer:" << (dlg.m_timerSessionRefresh ? "active" : "none") <<
+      std::dec << " pendingIrqs:" << dlg.m_incomingRequestTransactionIds.size() ;
     return os;
   }
 
@@ -256,9 +280,9 @@ namespace drachtio {
 
     m_transportAddress = tpn->tpn_host ;
     m_transportPort = tpn->tpn_port ;
-    m_protocol = tpn->tpn_proto ;      
+    m_protocol = tpn->tpn_proto ;
   }
-	tport_t* SipDialog::getTport(void) { 
+	tport_t* SipDialog::getTport(void) {
 		tport_t* tp = nullptr;
 
     checkTportState();
@@ -272,7 +296,7 @@ namespace drachtio {
         }
         else {
           DR_LOG(log_debug) << "SipDialog::getTport: retrieving tport from delayed orq " << std::hex << (void *) m_orqAck << ": " << (void *) tp;
-          m_tp = tp;
+          setTport(tp); tport_unref(tp);   // setTport takes its own ref; keeps m_transportAddress in step
         }
         nta_outgoing_destroy(m_orqAck);
         m_orqAck = nullptr; 

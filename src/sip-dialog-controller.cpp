@@ -28,6 +28,7 @@ THE SOFTWARE.
 #include <boost/algorithm/string/replace.hpp>
 
 #include <sofia-sip/su_alloc.h>
+#include <sofia-sip/tport.h>
 
 namespace drachtio {
     class SipDialogController ;
@@ -43,6 +44,26 @@ namespace drachtio {
 namespace {
 
     const char* envSupportBestEffortTls = std::getenv("DRACHTIO_SUPPORT_BEST_EFFORT_TLS");
+
+    /**
+     * The TCP/TLS connection a request arrived on has closed (e.g. the peer reset it after
+     * our 183). RFC 3261 18.2.2 says to send the response on a new connection to the Via
+     * sent-by address, which sofia does; here we only pick our own transport of the same
+     * protocol for the Contact header. Returns nullptr for UDP and WS/WSS (a browser
+     * cannot accept a connection), in which case the response cannot be sent.
+     */
+    std::shared_ptr<drachtio::SipTransport> transportForNewConnection(sip_t const* sip, int code) {
+        if (!sip || !sip->sip_via) return nullptr;
+        const char* proto = sip_via_transport(sip->sip_via);
+        if (!proto || (strcasecmp(proto, "tcp") && strcasecmp(proto, "tls"))) return nullptr;
+        const char* host = sip->sip_via->v_received ? sip->sip_via->v_received : sip->sip_via->v_host;
+        auto p = drachtio::SipTransport::findAppropriateTransport(host, proto);
+        if (p) {
+            DR_LOG(drachtio::log_warning) << "SipDialogController::doRespondToSipRequest - connection for request has closed, sending "
+                << code << " on a new connection to Via sent-by " << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
+        }
+        return p;
+    }
 
     std::string combineCallIdAndCSeq(nta_outgoing_t* orq) {
         string callIdAndCSeq = nta_outgoing_call_id(orq);
@@ -124,18 +145,28 @@ namespace {
     }
 }
 
+namespace {
+    string formatSipTime(sip_time_t t) {
+        time_t tt = (time_t)t;
+        struct tm tm;
+        gmtime_r(&tt, &tm);
+        char buf[32];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+        return string(buf);
+    }
+}
 
 namespace drachtio {
-    RIP::RIP( const string& transactionId ) : m_transactionId(transactionId) {
+    RIP::RIP( const string& transactionId ) : m_transactionId(transactionId), m_created(sip_now()) {
             DR_LOG(log_debug) << "RIP::RIP txnId: " << transactionId  ;
 
         }
-    RIP::RIP( const string& transactionId, const string& dialogId ) : m_transactionId(transactionId), m_dialogId(dialogId) {
+    RIP::RIP( const string& transactionId, const string& dialogId ) : m_transactionId(transactionId), m_dialogId(dialogId), m_created(sip_now()) {
             DR_LOG(log_debug) << "RIP::RIP txnId: " << transactionId << " dialogId " << dialogId  ;
 
         }
     RIP::RIP( const string& transactionId, const string& dialogId,  std::shared_ptr<SipDialog> dlg, bool clearDialogOnResponse) :
-        m_transactionId(transactionId), m_dialogId(dialogId), m_dlg(dlg), m_bClearDialogOnResponse(clearDialogOnResponse) {
+        m_transactionId(transactionId), m_dialogId(dialogId), m_dlg(dlg), m_bClearDialogOnResponse(clearDialogOnResponse), m_created(sip_now()) {
             DR_LOG(log_debug) << "RIP::RIP txnId: " << transactionId << " dialogId " << dialogId << " clearDialogOnResponse " << clearDialogOnResponse ;
         }
 
@@ -178,6 +209,23 @@ namespace drachtio {
         return true ;
     }
     ///client-initiated outgoing messages (stack thread)
+    tport_t* SipDialogController::currentTportForDialog( std::shared_ptr<SipDialog>& dlg,
+            const sip_contact_t* remoteTarget, const char* method ) {
+        tport_t* tp = dlg->getTport() ;
+        if (nullptr == tp || nullptr == remoteTarget || nullptr == remoteTarget->m_url->url_host) return tp ;
+        if (!dlg->getTransportAddress().length()) return tp ;
+
+        tport_t* current = m_pController->getTportForContactAlias( tp, dlg->getProtocol().c_str(),
+            dlg->getTransportAddress().c_str(), remoteTarget->m_url->url_host, remoteTarget->m_url->url_port ) ;
+        if (nullptr == current || current == tp) return tp ;
+
+        DR_LOG(log_info) << "SipDialogController::currentTportForDialog - peer advertising "
+            << remoteTarget->m_url->url_host << " moved from tport " << std::hex << (void *) tp
+            << " to " << (void *) current << "; sending " << method << " there" ;
+        dlg->setTport(current) ;
+        return current ;
+    }
+
     void SipDialogController::doSendRequestInsideDialog( SipMessageData* pData ) {                
         nta_leg_t* leg = NULL ;
         nta_outgoing_t* orq = NULL ;
@@ -213,14 +261,37 @@ namespace drachtio {
             tags = makeTags( pData->getHeaders(), transport) ;
 
             tport_t* tp = dlg->getTport() ; //DH: this does NOT take out a reference
-            bool forceTport = NULL != tp ;  
+            bool forceTport = NULL != tp ;
 
             nta_leg_t *leg = const_cast<nta_leg_t *>(dlg->getNtaLeg());
             if( !leg ) {
                 assert( leg ) ;
                 throw std::runtime_error("unable to find active leg for dialog") ;
             }
-            
+
+            const sip_contact_t *remoteTarget = NULL ;
+            if( nta_leg_get_route( leg, NULL, &remoteTarget ) < 0 ) remoteTarget = NULL ;
+
+            /* a registered peer is tracked per-AOR and that binding wins: unlike the alias
+               table it survives the peer changing source address (mid-call handoff) */
+            std::shared_ptr<UaInvalidData> pRegBinding ;
+            if( remoteTarget && remoteTarget->m_url->url_host ) {
+                pRegBinding = m_pController->findTportForSubscription(
+                    remoteTarget->m_url->url_user, remoteTarget->m_url->url_host ) ;
+            }
+
+            /* The pin taken at dialog creation is never revisited, so a peer that silently
+               abandoned that connection (no FIN/RST) swallows this request until Timer F.
+               Follow it to its current connection if the alias table knows one; a miss leaves
+               the pin alone. See DrachtioController::cacheContactAlias. */
+            if (!pRegBinding) {
+                tport_t* current = currentTportForDialog(dlg, remoteTarget, name.c_str()) ;
+                if (current != tp) {
+                    tp = current ;
+                    forceTport = true ;
+                }
+            }
+
             /* race condition: we are sending a BYE during a re-invite transaction.  Generate a cancel first */
             if (sip_method_bye == method) {
                 std::shared_ptr<IIP> iip;
@@ -259,14 +330,14 @@ namespace drachtio {
                 DR_LOG(log_debug) << "SipDialogController::doSendRequestInsideDialog - defaulting request uri to " << requestUri  ;
 
                 // we need to check if there was a mid-call network handoff, where this client jumped networks
-                std::shared_ptr<UaInvalidData> pData = m_pController->findTportForSubscription( target->m_url->url_user, target->m_url->url_host ) ;
-                if( NULL != pData ) {
-                    DR_LOG(log_debug) << "SipDialogController::doSendRequestInsideDialog found cached tport for this client " << std::hex << (void *) pData->getTport();
+                // (pRegBinding was resolved above, from this same remote target)
+                if( pRegBinding ) {
+                    DR_LOG(log_debug) << "SipDialogController::doSendRequestInsideDialog found cached tport for this client " << std::hex << (void *) pRegBinding->getTport();
                     //DH: I am now holding a tport that I did not take out a reference for
                     //what if while I am holding it the registration expires and the tport is destroyed?
-                    if (pData->getTport() != tp) {
-                        DR_LOG(log_info) << "SipDialogController::doSendRequestInsideDialog client has done a mid-call handoff; tp is now " << std::hex << (void *) pData->getTport();
-                        tp = pData->getTport();
+                    if (pRegBinding->getTport() != tp) {
+                        DR_LOG(log_info) << "SipDialogController::doSendRequestInsideDialog client has done a mid-call handoff; tp is now " << std::hex << (void *) pRegBinding->getTport();
+                        tp = pRegBinding->getTport();
                         forceTport = true ;
                     }
                }
@@ -412,6 +483,8 @@ namespace drachtio {
                     addRIP( orq, p ) ;       
                 }
                 if( sip_method_invite == method ) {
+                    // reINVITE: its ACK takes this CSeq, not a later PRACK's; the orq is freed when the 200 OK arrives
+                    dlg->setSeq( sip->sip_cseq->cs_seq ) ;
                     addOutgoingInviteTransaction( leg, orq, sip, dlg ) ;
                 }
 
@@ -760,7 +833,61 @@ namespace drachtio {
         deleteTags(tags);
    }
 
+    void SipDialogController::trackTportLiveness(nta_outgoing_t* orq, sip_t const* sip) {
+        unsigned int N = m_pController->getTportMaxConsecutiveTimeouts();
+        if (0 == N) return; // feature disabled: no map access, no tport calls
+
+        // Classify this response's evidence about the transport:
+        //  - timeout: NULL sip (in-dialog / refresh re-INVITE timeout) or an nta-fabricated internal
+        //    408 (out-of-dialog timeout). Counts as "no response" -> increment.
+        //  - alive: a real response received off the wire (not internally generated) -> reset, since
+        //    bytes actually came back over the connection.
+        //  - neither: an nta-fabricated non-408 failure (e.g. internal 503 "No transport", 410) is a
+        //    send-side error, not proof of liveness and not a peer timeout -> leave the counter as-is.
+        bool isInternal = nta_sip_is_internal(sip); // true when sip == NULL
+        bool isTimeout = isInternal &&
+            (NULL == sip || (sip->sip_status && 408 == sip->sip_status->st_status));
+        bool isAlive = !isInternal; // a genuine wire response proves the transport is alive
+
+        // hot healthy path: nothing tracked yet and this response won't change any counter
+        if (!isTimeout && m_mapTportConsecutiveTimeouts.empty()) return;
+
+        tport_t* tp = nta_outgoing_transport(orq); // new reference
+        if (nullptr == tp) return; // DNS-delayed orq; nothing to track yet
+
+        if (!tport_is_secondary(tp) || tport_is_udp(tp)) {
+            // never track/close a primary (listening) transport or a UDP (connectionless) transport
+            tport_unref(tp);
+            return;
+        }
+
+        tp_name_t const* tpn = tport_name(tp);
+        if (!tpn || !tpn->tpn_proto || !tpn->tpn_host || !tpn->tpn_port) {
+            tport_unref(tp);
+            return;
+        }
+        string key = string(tpn->tpn_proto) + "/" + tpn->tpn_host + ":" + tpn->tpn_port;
+
+        if (isTimeout) {
+            unsigned int c = ++m_mapTportConsecutiveTimeouts[key];
+            DR_LOG(log_info) << "SipDialogController::trackTportLiveness - " << key << " consecutive request timeout #" << c << " (threshold " << N << ")";
+            if (c >= N) {
+                DR_LOG(log_warning) << "SipDialogController::trackTportLiveness - " << key << " reached " << N << " consecutive request timeouts; closing transport so the next request reconnects";
+                tport_shutdown(tp, 2);
+                m_mapTportConsecutiveTimeouts.erase(key);
+            }
+        }
+        else if (isAlive) {
+            // a genuine wire response proves the transport is alive; clear any timeout streak.
+            // (internally-generated non-408 failures fall through and leave the counter unchanged)
+            m_mapTportConsecutiveTimeouts.erase(key);
+        }
+
+        tport_unref(tp);
+    }
+
     int SipDialogController::processResponseOutsideDialog( nta_outgoing_t* orq, sip_t const* sip )  {
+        trackTportLiveness(orq, sip);
         DR_LOG(log_debug) << "SipDialogController::processResponseOutsideDialog"  ;
         string transactionId ;
         std::shared_ptr<SipDialog> dlg ;
@@ -792,6 +919,23 @@ namespace drachtio {
             transactionId = iip->getTransactionId() ;   
             dlg = iip->dlg() ;   
 
+            /* A UAS retransmits its 2xx until the ACK arrives, over reliable transports too
+               (RFC 3261 13.3.1.4). On UDP m_timerDHandler absorbs it above, but on TCP/TLS a
+               copy that arrives before the application has sent the ACK would re-run dialog
+               creation below: the duplicate insert fails, the app transaction (removed on the
+               first 2xx) can no longer be found, and the dialog is dropped from the client
+               controller, so the peer's later BYE gets a 481. The ACK the app is about to send
+               answers every copy, so drop it. */
+            if (sip->sip_cseq->cs_method == sip_method_invite && 200 == sip->sip_status->st_status &&
+                200 == dlg->getSipStatus()) {
+                const char* rtag = nta_leg_get_rtag(iip->leg()) ;
+                if (rtag && sip->sip_to->a_tag && 0 == strcmp(rtag, sip->sip_to->a_tag)) {
+                    DR_LOG(log_info) << "SipDialogController::processResponseOutsideDialog - discarding 200 OK retransmitted before the ACK was sent, callid: " <<
+                        sip->sip_call_id->i_id ;
+                    msg_destroy( msg ) ;
+                    return 0 ;
+                }
+            }
 
             //update dialog variables            
             dlg->setSipStatus( sip->sip_status->st_status ) ;
@@ -859,7 +1003,25 @@ namespace drachtio {
                     }
                     else {
                       url_t const * url = nta_outgoing_route_uri(orq);
-                      string routeUri = string((url ? url->url_scheme : "sip")) + ":" + meta.getAddress() + ":" + meta.getPort();
+                      // Preserve TLS on the in-dialog route. When the INVITE was sent over TLS,
+                      // a bare "sip:<ip>:<port>" here makes the ACK (and later in-dialog requests)
+                      // default to UDP, so the remote never sees the ACK on the TLS dialog and
+                      // clears the call with 408. Read the transport the request was actually sent
+                      // on (tpn_proto: udp/tcp/tls/ws/wss) and only rewrite the TLS case; every
+                      // other transport keeps the historical bare route unchanged. tpn_proto is
+                      // used instead of meta.getProtocol() because the latter classifies wss/ws as
+                      // "tcp" (tport_has_tls is set only by the TLS transport type), which would
+                      // otherwise stamp ;transport=tcp onto WebSocket/WebRTC NAT routes.
+                      tport_t* tp = nta_outgoing_transport(orq); // takes a reference
+                      const char* proto = tp ? tport_name(tp)->tpn_proto : NULL;
+                      string routeUri;
+                      if (proto && 0 == strcmp(proto, "tls")) {
+                        routeUri = "sips:" + meta.getAddress() + ":" + meta.getPort() + ";transport=tls";
+                      }
+                      else {
+                        routeUri = string((url ? url->url_scheme : "sip")) + ":" + meta.getAddress() + ":" + meta.getPort();
+                      }
+                      if (tp) tport_unref(tp);
                       dlg->setRouteUri(routeUri);
                       DR_LOG(log_info) << "SipDialogController::processResponseOutsideDialog - (UAC) detected nat setting route to: " <<   routeUri;
                     }
@@ -994,19 +1156,23 @@ namespace drachtio {
             sip_t *sip = sip_object( msg );
 
             tport_t *tp = nta_incoming_transport(m_agent, irq, msg) ; 
+            std::shared_ptr<SipTransport> pNewConnection = tp ? nullptr : transportForNewConnection(sip, code);
 
-            if (!tp || tport_is_shutdown(tp)) {
+            if (!tp && !pNewConnection) {
                 failMsg = "transport for response has been shutdown or closed";
                 DR_LOG(log_error) << "SipDialogController::doRespondToSipRequest - unable to forward response as transport has been closed or shutdown "
                     << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
                 bSentOK = false;
                 transportGone = true;
-                msg_destroy(msg);
+                // Do NOT msg_destroy(msg) here — the outer msg_destroy(msg) at the
+                // convergence point below releases the ref taken by
+                // nta_incoming_getrequest() for both branches. Destroying here
+                // over-decrements the request-msg refcount by 1, which crashes
+                // Sofia later in incoming_reclaim (the msg's su_home gets freed
+                // prematurely, then su_free(home, irq) becomes a UAF).
             }
             else {
-                tport_t *tport = tport_parent( tp ) ;
-
-                pSelectedTransport = SipTransport::findTransport( tport ) ;
+                pSelectedTransport = tp ? SipTransport::findTransport( tport_parent( tp ) ) : pNewConnection ;
                 if (!pSelectedTransport) {
                     bSentOK = false;
                     failMsg = "Unable to find transport for transaction";
@@ -1019,7 +1185,7 @@ namespace drachtio {
 
                     pSelectedTransport->getDescription(transportDesc);
 
-                    tport_unref( tp ) ;
+                    if (tp) tport_unref( tp ) ;
             
                     //create tags for headers
                     tags = makeTags( headers, transportDesc,
@@ -1053,7 +1219,7 @@ namespace drachtio {
 
                 sip_contact_t* contact = sip->sip_contact ;
                 if( contact ) {
-                    if( !tport_is_dgram(tp) /*&& NULL != strstr( contact->m_url->url_host, ".invalid") */) {
+                    if( tp && !tport_is_dgram(tp) /*&& NULL != strstr( contact->m_url->url_host, ".invalid") */) {
                         bool add = true ;
                         unsigned long expires = 0 ;
 
@@ -1132,7 +1298,8 @@ namespace drachtio {
             msg_t* msg = nta_incoming_getrequest( irq ) ;   //allocates a reference
             sip_t *sip = sip_object( msg );
             tport_t *tp = nta_incoming_transport(m_agent, irq, msg) ;
-            if (!tp || tport_is_shutdown(tp)) {
+            std::shared_ptr<SipTransport> pNewConnection = tp ? nullptr : transportForNewConnection(sip, code);
+            if (!tp && !pNewConnection) {
               failMsg = "transport for response has been shutdown or closed";
               DR_LOG(log_error) << "SipDialogController::doRespondToSipRequest - unable to forward response as transport has been closed or shutdown "
                   << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
@@ -1141,13 +1308,11 @@ namespace drachtio {
               msg_destroy(msg);
             }
             else {
-              tport_t *tport = tport_parent( tp ) ;
-
-              pSelectedTransport = SipTransport::findTransport( tport ) ;
+              pSelectedTransport = tp ? SipTransport::findTransport( tport_parent( tp ) ) : pNewConnection ;
               assert(pSelectedTransport); 
               pSelectedTransport->getDescription(transportDesc);
 
-              tport_unref( tp ) ;
+              if (tp) tport_unref( tp ) ;
               //create tags for headers
               tags = makeTags( headers, transportDesc,
                 pSelectedTransport->hasExternalIp() ? pSelectedTransport->getExternalIp().c_str() : NULL) ;
@@ -1157,14 +1322,24 @@ namespace drachtio {
                   ,TAG_IF(!body.empty(), SIPTAG_PAYLOAD_STR(body.c_str()))
                   ,TAG_IF(!contentType.empty(), SIPTAG_CONTENT_TYPE_STR(contentType.c_str()))
                   ,TAG_NEXT(tags)
-                  ,TAG_END() ) ; 
+                  ,TAG_END() ) ;
               if( 0 != rc ) {
                   DR_LOG(log_error) << "Error " << dec << rc << " sending response on UPDATE  irq " << hex << irq <<
                       " - this is usually because the application provided a syntactically-invalid header";
                   bSentOK = false ;
                   failMsg = "Unknown server error sending response" ;
               }
+              msg_destroy(msg); // release the reference
             }
+
+            // clean up UPDATE transaction - remove from maps to prevent double-free in clearDanglingIncomingRequests
+            string updateTxnId = dlg->getUpdateTransactionId();
+            if (!updateTxnId.empty()) {
+              findAndRemoveTransactionIdForIncomingRequest(updateTxnId);
+              dlg->removeIncomingRequestTransaction(updateTxnId);
+              m_pController->getClientController()->removeNetTransaction(updateTxnId);
+            }
+            dlg->clearUpdateIrq();
           }
           else {
             /* invite in progress */
@@ -1182,8 +1357,9 @@ namespace drachtio {
                 sip_t *sip = sip_object( msg );
 
                 tport_t *tp = nta_incoming_transport(m_agent, irq, msg) ;
+                std::shared_ptr<SipTransport> pNewConnection = tp ? nullptr : transportForNewConnection(sip, code);
                 dialogId = dlg->getDialogId();
-                if (!tp || tport_is_shutdown(tp)) {
+                if (!tp && !pNewConnection) {
                     failMsg = "transport for response has been shutdown or closed";
                     DR_LOG(log_error) << "SipDialogController::doRespondToSipRequest - unable to forward response as transport has been closed or shutdown "
                         << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
@@ -1199,9 +1375,7 @@ namespace drachtio {
                     msg_destroy(msg);
                 }
                 else {
-                    tport_t *tport = tport_parent( tp ) ;
-
-                    pSelectedTransport = SipTransport::findTransport( tport ) ;
+                    pSelectedTransport = tp ? SipTransport::findTransport( tport_parent( tp ) ) : pNewConnection ;
                     assert(pSelectedTransport); 
 
                     pSelectedTransport->getContactUri(contact, true);
@@ -1220,7 +1394,7 @@ namespace drachtio {
 
                     pSelectedTransport->getDescription(transportDesc);
 
-                    tport_unref( tp ) ;
+                    if (tp) tport_unref( tp ) ;
             
                     //create tags for headers
                     tags = makeTags( headers, transportDesc,
@@ -1268,7 +1442,13 @@ namespace drachtio {
 
                     /* set session timer if required */
                     sip_session_expires_t *sessionExpires = nullptr;
+                    bool bAddRequireTimer = false;
                     if( 200 == code && sip->sip_request->rq_method == sip_method_invite ) {
+                        /* RFC 4028 sec 9: the 2xx MUST carry Require: timer when the refresher is
+                           the UAC, and SHOULD when the refresher is the UAS and the request
+                           advertised Supported: timer. */
+                        const bool bReqSupportsTimer =
+                            sip->sip_supported && sip_has_supported(sip->sip_supported, "timer");
                         string strSessionExpires ;
                         if( searchForHeader( tags, siptag_session_expires_str, strSessionExpires ) ) {
                             sip_session_expires_t* se = sip_session_expires_make(m_pController->getHome(), strSessionExpires.c_str() );
@@ -1282,21 +1462,45 @@ namespace drachtio {
                                 DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - per app UAC is refresher, interval will be " << interval  ;
                             }
                             dlg->setSessionTimer(interval, who) ;
+                            bAddRequireTimer = (who == SipDialog::they_are_refresher) || bReqSupportsTimer;
                             su_free( m_pController->getHome(), se ) ;
                         }
-                        else if (sip->sip_session_expires && sip->sip_session_expires->x_refresher) {
+                        else if (sip->sip_session_expires) {
                             sip_session_expires_t* se = sip->sip_session_expires;
-                            sessionExpires = sip_session_expires_copy(m_pController->getHome(), se);
                             unsigned long interval = std::max((unsigned long) 90, se->x_delta);
-                            SipDialog::SessionRefresher_t who = !se->x_refresher || 0 == strcmp( se->x_refresher, "uac") ? SipDialog::they_are_refresher : SipDialog::we_are_refresher;
+                            /* RFC 4028 sec 9 leaves the choice of refresher to the UAS when the
+                               UAC's offer omits a 'refresher' parameter. If the UAC specified one
+                               we honor it; otherwise we fall back to the operator-configured
+                               default (sip/session-timers/@default-refresher). A default of "none"
+                               means we decline to run a session timer for refresher-less offers:
+                               we neither echo Session-Expires nor arm a timer, restoring the
+                               pre-session-timer-default behavior. */
+                            const string& configuredDefault = m_pController->getConfig()->getSessionTimerDefaultRefresher();
+                            const char* refresher = (se->x_refresher && *se->x_refresher) ? se->x_refresher : configuredDefault.c_str();
 
-                            if (who == SipDialog::we_are_refresher) {
-                                DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - UAC asked us to refresh, interval will be " << interval  ;
+                            if (0 == strcmp(refresher, "none")) {
+                                DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - UAC offered Session-Expires without a refresher and default-refresher is 'none'; not arming a session timer"  ;
                             }
                             else {
-                                DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - UAC is refresher, interval will be " << interval  ;
+                                SipDialog::SessionRefresher_t who = 0 == strcmp(refresher, "uac") ?
+                                    SipDialog::they_are_refresher : SipDialog::we_are_refresher;
+
+                                ostringstream seHdr;
+                                seHdr << interval << ";refresher=" << refresher;
+                                sessionExpires = sip_session_expires_make(m_pController->getHome(), seHdr.str().c_str());
+
+                                if (!se->x_refresher) {
+                                    DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - UAC offered Session-Expires without refresher, defaulting to refresher=" << refresher << ", interval will be " << interval  ;
+                                }
+                                else if (who == SipDialog::we_are_refresher) {
+                                    DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - UAC asked us to refresh, interval will be " << interval  ;
+                                }
+                                else {
+                                    DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest - UAC is refresher, interval will be " << interval  ;
+                                }
+                                dlg->setSessionTimer(interval, who) ;
+                                bAddRequireTimer = (who == SipDialog::they_are_refresher) || bReqSupportsTimer;
                             }
-                            dlg->setSessionTimer(interval, who) ;
                         }
                     }
 
@@ -1308,6 +1512,7 @@ namespace drachtio {
                             ,TAG_IF(!body.empty(), SIPTAG_PAYLOAD_STR(body.c_str()))
                             ,TAG_IF(!contentType.empty(), SIPTAG_CONTENT_TYPE_STR(contentType.c_str()))
                             ,TAG_IF(sessionExpires, SIPTAG_SESSION_EXPIRES(sessionExpires))
+                            ,TAG_IF(bAddRequireTimer, SIPTAG_REQUIRE_STR("timer"))
                             ,TAG_NEXT(tags)
                             ,TAG_END() ) ;
 
@@ -1328,8 +1533,9 @@ namespace drachtio {
                             ,TAG_IF(!body.empty(), SIPTAG_PAYLOAD_STR(body.c_str()))
                             ,TAG_IF(!contentType.empty(), SIPTAG_CONTENT_TYPE_STR(contentType.c_str()))
                             ,TAG_IF(sessionExpires, SIPTAG_SESSION_EXPIRES(sessionExpires))
+                            ,TAG_IF(bAddRequireTimer, SIPTAG_REQUIRE_STR("timer"))
                             ,TAG_NEXT(tags)
-                            ,TAG_END() ) ; 
+                            ,TAG_END() ) ;
                         if( 0 != rc ) {
                             DR_LOG(log_error) << "Error " << dec << rc << " sending response on irq " << hex << irq <<
                                 " - this is usually because the application provided a syntactically-invalid header";
@@ -1337,12 +1543,13 @@ namespace drachtio {
                             failMsg = "Unknown server error sending response" ;
                         }
                         else {
-                            if( sip_method_subscribe == nta_incoming_method(irq) ) {
+                            if( sip_method_subscribe == nta_incoming_method(irq) || sip_method_refer == nta_incoming_method(irq) ) {
                                 bClearIIP = true ;
 
-                                // add dialog for SUBSCRIBE dialogs
+                                // add dialog for SUBSCRIBE dialogs, and for the implicit subscription of an out-of-dialog
+                                // REFER (RFC 7647 §5: a REFER is accepted with 200; a 202 is still treated as success)
                                 if( 202 == code || 200 == code ) {
-                                DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest: adding dialog for subscribe with dialog id " <<  dlg->getDialogId()  ;
+                                DR_LOG(log_debug) << "SipDialogController::doRespondToSipRequest: adding dialog for subscribe/refer with dialog id " <<  dlg->getDialogId()  ;
                                 this->addDialog( dlg ) ;
                                 }
                             }
@@ -1363,6 +1570,7 @@ namespace drachtio {
                                 TimerEventHandle t = m_pTQM->addTimer("timerH",
                                     std::bind(&SipDialogController::endRetransmitFinalResponse, this, irq, tp, dlg), NULL, TIMER_H_MSECS ) ;
                                 dlg->setTimerH(t) ;
+                                dlg->setInviteIrq(irq) ;
                             }
 
                             // stats
@@ -1459,7 +1667,16 @@ namespace drachtio {
             IIP_Clear(m_invitesInProgress, iip);
         }
 
-        if( bDestroyIrq && !transportGone) nta_incoming_destroy(irq) ;    
+        // Destroy the irq even when the transport is gone — otherwise the irq
+        // holds a tport reference and Sofia can never zap the closed secondary
+        // tport. Earlier reverts (PRs #473 / #18, commit 16aab933fa) added a
+        // !transportGone guard here because Sofia crashed in incoming_reclaim;
+        // root cause was a separate request-msg refcount over-decrement in
+        // the transport-gone branch above (a redundant msg_destroy(msg)),
+        // now removed. With the refcount balanced, incoming_reclaim runs
+        // safely and Sofia's normal final_failed -> terminated -> mass_destroy
+        // chain reclaims the irq, releasing its tport ref.
+        if( bDestroyIrq ) nta_incoming_destroy(irq) ;
 
         pData->~SipMessageData() ;
 
@@ -1482,13 +1699,14 @@ namespace drachtio {
                 std::shared_ptr<IIP> iip ;
                 std::shared_ptr<SipDialog> dlg ;       
                 if (!IIP_FindByLeg(m_invitesInProgress, leg, iip)) {
-                    
+
                     /* not a new INVITE, so it should be found as an existing dialog; i.e. a reINVITE */
                     if( !findDialogByLeg( leg, dlg ) ) {
-                        DR_LOG(log_error) << "SipDialogController::processRequestInsideDialog - unable to find Dialog for leg"  ;
-                        assert(0) ;
+                        DR_LOG(log_warning) << "SipDialogController::processRequestInsideDialog - received ACK but no IIP or dialog found for leg (stale or invalid ACK)"  ;
+                        nta_incoming_destroy(irq);
                         return -1 ;
                     }
+                    this->clearSipTimers(dlg);
                 }
                 else {
                     transactionId = iip->getTransactionId() ;
@@ -1529,7 +1747,7 @@ namespace drachtio {
                   client_ptr client = m_pClientController->findClientForNetTransaction(p->getTransactionId());
                   if(client) {
                       void (BaseClient::*fn)(const string&, const string&, const SipMsgData_t&) = &BaseClient::sendSipMessageToClient;
-                      m_pClientController->getIOService().post( std::bind(fn, client, p->getTransactionId(), encodedMessage, meta)) ;
+                      boost::asio::post( m_pClientController->getIOContext(), std::bind(fn, client, p->getTransactionId(), encodedMessage, meta)) ;
                   }
 
                   STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_RESPONSES_OUT, {{"method", sip->sip_request->rq_method_name},{"code", "200"}})
@@ -1553,12 +1771,24 @@ namespace drachtio {
                 // 481 to the CANCEL
                 nta_incoming_treply( irq, SIP_481_NO_TRANSACTION, TAG_END() ) ;  
 
-                // BYE to the far end
+                /* BYE to the far end. drachtio generates this one itself, so it does not pass
+                   through doSendRequestInsideDialog and needs the same check: if the peer
+                   reconnected, the pin points at a socket this teardown would vanish into,
+                   leaving the far end with a call nobody hangs up. */
+                const sip_contact_t* byeTarget = NULL ;
+                if (nta_leg_get_route( leg, NULL, &byeTarget ) < 0) byeTarget = NULL ;
+                tport_t* byeTport = dlg->getTport() ;
+                if (byeTarget && byeTarget->m_url->url_host &&
+                        !m_pController->findTportForSubscription(
+                            byeTarget->m_url->url_user, byeTarget->m_url->url_host )) {
+                    byeTport = currentTportForDialog(dlg, byeTarget, "BYE") ;
+                }
+
                 nta_outgoing_t* orq = nta_outgoing_tcreate( leg, NULL, NULL,
                                         NULL,
                                         SIP_METHOD_BYE,
                                         NULL,
-                                        TAG_IF(dlg->getTport(), NTATAG_TPORT(dlg->getTport())),
+                                        TAG_IF(byeTport, NTATAG_TPORT(byeTport)),
                                         SIPTAG_REASON_STR("SIP ;cause=200 ;text=\"CANCEL after 200 OK\""),
                                         TAG_END() ) ;
 
@@ -1601,9 +1831,8 @@ namespace drachtio {
                 /* we are relying on the client to eventually respond. Clients should be treated as unreliable in this sense.
                  Store txnId with dlg so we can clear them if client has not responded by the time we tear down the dialog. 
                  
-                 BYE is an exception, because we clear the dialog when we receive the BYE (not when we send the 200 OK)
-                 and as a result if we added it below we would immediately delete the irq and generate a 500 before
-                 the client had a chance to respond.
+                 BYE is an exception: it has its own cleanup timer below, because we clear the dialog
+                 when we receive BYE rather than when the application sends its response.
                  */
                 if (sip_method_bye != sip->sip_request->rq_method) {
                   dlg->addIncomingRequestTransaction(transactionId);
@@ -1652,20 +1881,32 @@ namespace drachtio {
                         case sip_method_message:
                         case sip_method_publish:
                         case sip_method_subscribe:
-                            DR_LOG(log_debug) << "SipDialogController::processRequestInsideDialog: received irq " << std::hex << (void *) irq << " for out-of-dialog request"  ;
-                            rc = m_pController->processMessageStatelessly( msg, (sip_t*) sip);
+                            // Pass irq so processMessageStatelessly sends any rejection
+                            // (e.g. 503 when no client/route is available) on the irq via
+                            // nta_incoming_treply rather than via the stateless
+                            // nta_msg_mreply path. mreply destroys the request msg
+                            // internally (sofia nta.c:3950-3951), which over-decrements
+                            // the refcount the irq still relies on; that caused SIGABRT
+                            // later in incoming_reclaim's su_free. Responding via the
+                            // irq also advances its state, preventing the
+                            // nta_incoming_destroy below from auto-firing a second 500.
+                            DR_LOG(log_info) << "SipDialogController::processRequestInsideDialog: received "
+                                << sip->sip_request->rq_method_name << " during invite-in-progress, routing as out-of-dialog";
+                            dlg->removeIncomingRequestTransaction(transactionId);
+                            rc = m_pController->processMessageStatelessly(msg, (sip_t*)sip, irq);
+                            nta_incoming_destroy(irq);
                             return rc;
 
                         case sip_method_update:
-                          DR_LOG(log_debug) << "SipDialogController::processRequestInsideDialog: received irq " << std::hex << (void *) irq << " for update request during invite"  ;
-                          
+                          DR_LOG(log_info) << "SipDialogController::processRequestInsideDialog: received UPDATE during invite-in-progress, irq " << std::hex << (void *) irq  ;
+
                           // if we have an update irq then return 500: https://datatracker.ietf.org/doc/html/rfc3311#section-5.2
                           if (dlg->getUpdateIrq()) {
                             nta_incoming_treply( irq, SIP_500_INTERNAL_SERVER_ERROR, TAG_END() ) ;
                             return 0;
                           }
-                          dlg->setUpdateIrq(irq);
-                          routed = m_pController->getClientController()->route_request_inside_invite( encodedMessage, meta, irq, sip, 
+                          dlg->setUpdateIrq(irq, transactionId);
+                          routed = m_pController->getClientController()->route_request_inside_invite( encodedMessage, meta, irq, sip,
                             dlg->getTransactionId(), dlg->getDialogId() );
                           break;
 
@@ -1674,9 +1915,18 @@ namespace drachtio {
                     }
                 }
 
+                if (!routed && dlg->getSipStatus() >= 200 && sip_method_bye != sip->sip_request->rq_method) {
+                    DR_LOG(log_warning) << "SipDialogController::processRequestInsideDialog - "
+                                        << "no client found for " << sip->sip_request->rq_method_name
+                                        << ", destroying irq for txn " << transactionId;
+                    nta_incoming_treply( irq, SIP_481_NO_TRANSACTION, TAG_END() ) ;
+                    nta_incoming_destroy( irq );
+                    return 0;
+                }
+
                 addIncomingRequestTransaction( irq, transactionId) ;
-    
-                if( sip_method_bye == sip->sip_request->rq_method || 
+
+                if( sip_method_bye == sip->sip_request->rq_method ||
                     (sip_method_notify == sip->sip_request->rq_method && !dlg->isInviteDialog() &&
                         NULL != sip->sip_subscription_state && 
                         NULL != sip->sip_subscription_state->ss_substate &&
@@ -1688,7 +1938,16 @@ namespace drachtio {
                     //clear dialog when we send a 200 OK response to BYE
                     SD_Clear(m_dialogs, leg ) ;
                     if( !routed ) {
-                        nta_incoming_treply( irq, SIP_481_NO_TRANSACTION, TAG_END() ) ;                
+                        DR_LOG(log_warning) << "SipDialogController::processRequestInsideDialog - "
+                                            << "no client found for BYE, destroying irq for txn " << transactionId;
+                        nta_incoming_treply( irq, SIP_481_NO_TRANSACTION, TAG_END() ) ;
+                        findAndRemoveTransactionIdForIncomingRequest( transactionId );
+                        nta_incoming_destroy( irq );
+                    }
+                    else if( sip_method_bye == sip->sip_request->rq_method ) {
+                        // Schedule cleanup in case client never responds to BYE
+                        m_pTQM->addTimer("general-sip",
+                            std::bind(&SipDialogController::timeoutIncomingRequest, this, transactionId), NULL, 32000);
                     }
                     
                     // check for race condition where we received a BYE with a re-INVITE we sent still outstanding
@@ -1717,6 +1976,7 @@ namespace drachtio {
         return rc ;
     }
     int SipDialogController::processResponseInsideDialog( nta_outgoing_t* orq, sip_t const* sip )  {
+        trackTportLiveness(orq, sip);
         DR_LOG(log_debug) << "SipDialogController::processResponseInsideDialog: "  ;
     	ostringstream o ;
         std::shared_ptr<RIP> rip  ;
@@ -1764,7 +2024,8 @@ namespace drachtio {
                     DR_LOG(log_debug) << "SipDialogController::processResponseInsideDialog: no session expires header found";
                 }
             }
-            if (rip->shouldClearDialogOnResponse()) {
+            // as with the RIP below, a provisional response (e.g. 1xx to a BYE) must not clear the dialog
+            if (statusCode >= 200 && rip->shouldClearDialogOnResponse()) {
                 string dialogId = rip->getDialogId() ;
                 if (sip->sip_cseq->cs_method == sip_method_bye && (sip->sip_status->st_status == 407 || sip->sip_status->st_status == 401)) {
                     DR_LOG(log_debug) << "SipDialogController::processResponseInsideDialog: NOT clearing dialog after receiving 401/407 response to BYE"  ;
@@ -1772,13 +2033,21 @@ namespace drachtio {
                 else if( dialogId.length() > 0 ) {
                     DR_LOG(log_debug) << "SipDialogController::processResponseInsideDialog: clearing dialog after receiving response to BYE or notify w/ subscription-state terminated"  ;
                     SD_Clear(m_dialogs, dialogId ) ;
+                    // a NOTIFY we sent ended the subscription (SUBSCRIBE, or the implicit one of a REFER): the client
+                    // controller only drops its dialog mapping on BYE responses, so drop it here as well
+                    if (sip->sip_cseq->cs_method == sip_method_notify) {
+                        m_pController->getClientController()->removeDialog( dialogId ) ;
+                    }
                 }
                 else {
                     DR_LOG(log_debug) << "SipDialogController::processResponseInsideDialog: got 200 OK to BYE but don't have dialog id"  ;
                     assert(false) ;
                 }
             }
-            clearRIP( orq ) ;     
+            // keep the RIP until the final response, so a final after a 1xx (e.g. 180/183 to a reINVITE) still reaches the app
+            if (statusCode >= 200) {
+                clearRIP( orq ) ;
+            }
             msg_destroy(msg) ;   // releases reference
         }
         else {
@@ -1789,55 +2058,102 @@ namespace drachtio {
 		return 0 ;
     }
     int SipDialogController::processResponseToRefreshingReinvite( nta_outgoing_t* orq, sip_t const* sip ) {
+        trackTportLiveness(orq, sip);
         DR_LOG(log_debug) << "SipDialogController::processResponseToRefreshingReinvite: "  ;
-        ostringstream o ;
         std::shared_ptr<RIP> rip  ;
 
-        nta_leg_t* leg = nta_leg_by_call_id(m_pController->getAgent(), sip->sip_call_id->i_id);
-        if (!leg) {
-            DR_LOG(log_warning) << "SipDialogController::processResponseToRefreshingReinvite: unable to find leg for call-id "
-                                << sip->sip_call_id->i_id << ", probably glare condition with BYE and re-INVITE";
+        if( !findRIPByOrq( orq, rip ) ) {
+            DR_LOG(log_warning) << "SipDialogController::processResponseToRefreshingReinvite: "
+                                << "unable to find RIP for orq " << std::hex << (void*) orq;
+            nta_outgoing_destroy( orq ) ;
             return 0;
         }
-        std::shared_ptr<SipDialog> dlg ;
-        if( !findDialogByLeg( leg, dlg ) ) {
-            assert(0) ;
-        }
-        if( findRIPByOrq( orq, rip ) ) {
 
-            if( sip->sip_status->st_status != 200 ) {
-                DR_LOG(log_info) << "SipDialogController::processResponseToRefreshingReinvite: reinvite failed (status="
-                                 << sip->sip_status->st_status << ") - clearing dialog";
+        if( NULL == sip || NULL == sip->sip_status ) {
+            /* no response - transaction timed out */
+            std::shared_ptr<SipDialog> dlg ;
+            if( findDialogById( rip->getDialogId(), dlg ) ) {
+                DR_LOG(log_error) << "SipDialogController::processResponseToRefreshingReinvite: "
+                                  << "refresh re-INVITE timed out for dialog " << rip->getDialogId() << ", tearing down";
                 notifyTerminateStaleDialog( dlg );
-                clearRIP( orq );
-                return 0;
+            }
+            clearRIP( orq );
+            return 0;
+        }
+
+        int status = sip->sip_status->st_status ;
+        if( status < 200 ) {
+            /* ignore provisional responses to the refresh re-INVITE; keep the RIP around */
+            return 0;
+        }
+
+        std::shared_ptr<SipDialog> dlg ;
+        if( !findDialogById( rip->getDialogId(), dlg ) ) {
+            DR_LOG(log_warning) << "SipDialogController::processResponseToRefreshingReinvite: "
+                                << "unable to find dialog " << rip->getDialogId() << ", dialog already removed";
+            clearRIP( orq ) ;
+            return 0;
+        }
+
+        if( 200 == status ) {
+            /* reset session expires timer, if provided */
+            sip_session_expires_t* se = sip_session_expires(sip) ;
+            if( se ) {
+                //TODO: if session-expires value is less than min-se ACK and then BYE with Reason header
+                dlg->setSessionTimer( se->x_delta,
+                    !se->x_refresher || 0 == strcmp( se->x_refresher, "uac") ?
+                        SipDialog::we_are_refresher :
+                        SipDialog::they_are_refresher ) ;
+            }
+
+            if( sip->sip_contact ) {
+                string routeUri ;
+                dlg->getRouteUri( routeUri ) ;
+                tport_t* tp = dlg->getTport() ; // borrowed pointer; do not unref
+
+                nta_outgoing_t* ack_request = nta_outgoing_tcreate(const_cast<nta_leg_t*>(dlg->getNtaLeg()), NULL, NULL,
+                       routeUri.empty() ? NULL : URL_STRING_MAKE(routeUri.c_str()),
+                       SIP_METHOD_ACK,
+                       (url_string_t*) sip->sip_contact->m_url ,
+                       TAG_IF(tp, NTATAG_TPORT(tp)),
+                       TAG_END());
+
+                nta_outgoing_destroy( ack_request ) ;
+                STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_REQUESTS_OUT, {{"method", "ACK"}})
             }
             else {
-                /* reset session expires timer, if provided */
-                sip_session_expires_t* se = sip_session_expires(sip) ;
-                if( se ) {                
-                    //TODO: if session-expires value is less than min-se ACK and then BYE with Reason header    
-                    dlg->setSessionTimer( se->x_delta, 
-                        !se->x_refresher || 0 == strcmp( se->x_refresher, "uac") ? 
-                            SipDialog::we_are_refresher : 
-                            SipDialog::they_are_refresher ) ;
-                }
-             }
+                DR_LOG(log_error) << "SipDialogController::processResponseToRefreshingReinvite: "
+                                  << "200 OK to refresh re-INVITE for " << rip->getDialogId() << " has no Contact header, unable to send ACK";
+            }
 
-            nta_outgoing_t* ack_request = nta_outgoing_tcreate(leg, NULL, NULL, NULL,
-                   SIP_METHOD_ACK,
-                   (url_string_t*) sip->sip_contact->m_url ,
-                   TAG_END());
-
-            nta_outgoing_destroy( ack_request ) ;
             clearRIP( orq ) ;
-
-            STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_REQUESTS_OUT, {{"method", "ACK"}})
             return 0;
         }
-        nta_outgoing_destroy( orq ) ;
-        return 0 ;
-        
+        else if( 491 == status ) {
+            /* glare: remote also sent a re-INVITE.  Don't tear down, just re-arm the timer so we retry next interval */
+            sip_session_expires_t* reqSe = nullptr ;
+            msg_t* reqMsg = nta_outgoing_getrequest( orq ) ;  // adds a reference
+            if( reqMsg ) {
+                sip_t* reqSip = sip_object( reqMsg ) ;
+                if( reqSip && reqSip->sip_session_expires ) reqSe = reqSip->sip_session_expires ;
+            }
+            unsigned long secs = reqSe ? reqSe->x_delta : dlg->getSessionExpiresSecs() ;
+            if( secs ) dlg->setSessionTimer( secs, SipDialog::we_are_refresher ) ;
+            if( reqMsg ) msg_destroy( reqMsg ) ;   // releases reference
+
+            DR_LOG(log_info) << "SipDialogController::processResponseToRefreshingReinvite: "
+                             << "refresh re-INVITE got 491 (glare) for " << rip->getDialogId() << ", re-armed timer";
+
+            clearRIP( orq ) ;
+            return 0;
+        }
+        else {
+            DR_LOG(log_info) << "SipDialogController::processResponseToRefreshingReinvite: reinvite failed (status="
+                             << status << ") - clearing dialog";
+            notifyTerminateStaleDialog( dlg );
+            clearRIP( orq );
+            return 0;
+        }
     }
 
     int SipDialogController::processCancelOrAck( nta_incoming_magic_t* p, nta_incoming_t* irq, sip_t const *sip ) {
@@ -1851,7 +2167,9 @@ namespace drachtio {
                 DR_LOG(log_error) << "Unable to find invite-in-progress for irq " << hex << (void*) irq;
             }
             else {
-                DR_LOG(log_debug) << "SipDialogController::processCancelOrAck - clearing IIP for leg " << hex << (void*) iip->leg();   ;
+                std::shared_ptr<SipDialog> dlg = iip->dlg();
+                DR_LOG(log_debug) << "SipDialogController::processCancelOrAck - clearing IIP for leg " << hex << (void*) iip->leg();
+                clearSipTimers(dlg);
                 IIP_Clear(m_invitesInProgress, iip);
             }
             return -1 ;
@@ -1886,7 +2204,8 @@ namespace drachtio {
             //TODO: sofia has already sent 200 OK to cancel and 487 to INVITE.  Do we need to keep this irq around?
             //addIncomingRequestTransaction( irq, transactionId) ;
 
-            DR_LOG(log_debug) << "SipDialogController::processCancelOrAck - clearing IIP "   ;
+            DR_LOG(log_debug) << "SipDialogController::processCancelOrAck - clearing IIP, removing net transaction " << iip->getTransactionId() ;
+            m_pController->getClientController()->removeNetTransaction( iip->getTransactionId() ) ;
             IIP_Clear(m_invitesInProgress, iip);
             DR_LOG(log_debug) << "SipDialogController::processCancelOrAck - done clearing IIP "   ;
 
@@ -1952,49 +2271,68 @@ namespace drachtio {
         return 0 ;
     }
     void SipDialogController::notifyRefreshDialog( std::shared_ptr<SipDialog> dlg ) {
-        nta_leg_t *leg = nta_leg_by_call_id( m_pController->getAgent(), dlg->getCallId().c_str() );
-        if( leg ) {
-            string strSdp = dlg->getLocalEndpoint().m_strSdp ;
-            string strContentType = dlg->getLocalEndpoint().m_strContentType ;
-
-            assert( dlg->getSessionExpiresSecs() ) ;
-            ostringstream o,v ;
-            o << dlg->getSessionExpiresSecs() << "; refresher=uac" ;
-            v << dlg->getMinSE() ;
-
-            nta_outgoing_t* orq = nta_outgoing_tcreate( leg,  response_to_refreshing_reinvite, (nta_outgoing_magic_t *) m_pController,
-                                            NULL,
-                                            SIP_METHOD_INVITE,
-                                            NULL,
-                                            SIPTAG_SESSION_EXPIRES_STR(o.str().c_str()),
-                                            SIPTAG_MIN_SE_STR(v.str().c_str()),
-                                            SIPTAG_CONTACT_STR( dlg->getLocalContactHeader().c_str() ),
-                                            SIPTAG_CONTENT_TYPE_STR(strContentType.c_str()),
-                                            SIPTAG_PAYLOAD_STR(strSdp.c_str()),
-                                            TAG_END() ) ;
-            
-            string transactionId ;
-            generateUuid( transactionId ) ;
-
-            std::shared_ptr<RIP> p = std::make_shared<RIP>( transactionId ) ; 
-            addRIP( orq, p ) ;
-
-            DR_LOG(log_info) << "SipDialogController::notifyRefreshDialog - created orq " << std::hex << (void *) orq;
-
-            STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_REQUESTS_OUT, {{"method", "INVITE"}})
-
-            //m_pClientController->route_event_inside_dialog( "{\"eventName\": \"refresh\"}",dlg->getTransactionId(), dlg->getDialogId() ) ;
+        nta_leg_t *leg = const_cast<nta_leg_t *>(dlg->getNtaLeg()) ;
+        if( !leg ) {
+            DR_LOG(log_error) << "SipDialogController::notifyRefreshDialog - no leg for dialog " << dlg->getCallId() << ", tearing down" ;
+            notifyTerminateStaleDialog( dlg ) ;
+            return ;
         }
+
+        string strSdp = dlg->getLocalEndpoint().m_strSdp ;
+        string strContentType = dlg->getLocalEndpoint().m_strContentType ;
+
+        assert( dlg->getSessionExpiresSecs() ) ;
+        ostringstream o,v ;
+        o << dlg->getSessionExpiresSecs() << "; refresher=uac" ;
+        v << dlg->getMinSE() ;
+
+        string routeUri ;
+        dlg->getRouteUri( routeUri ) ;
+        tport_t* tp = dlg->getTport() ; // borrowed pointer; do not unref
+
+        nta_outgoing_t* orq = nta_outgoing_tcreate( leg,  response_to_refreshing_reinvite, (nta_outgoing_magic_t *) m_pController,
+                                        routeUri.empty() ? NULL : URL_STRING_MAKE(routeUri.c_str()),
+                                        SIP_METHOD_INVITE,
+                                        NULL,
+                                        SIPTAG_SESSION_EXPIRES_STR(o.str().c_str()),
+                                        SIPTAG_MIN_SE_STR(v.str().c_str()),
+                                        SIPTAG_CONTACT_STR( dlg->getLocalContactHeader().c_str() ),
+                                        SIPTAG_CONTENT_TYPE_STR(strContentType.c_str()),
+                                        SIPTAG_PAYLOAD_STR(strSdp.c_str()),
+                                        TAG_IF(tp, NTATAG_TPORT(tp)),
+                                        TAG_END() ) ;
+        if( NULL == orq ) {
+            DR_LOG(log_error) << "SipDialogController::notifyRefreshDialog - failed to create refresh re-INVITE for " << dlg->getCallId() << ", tearing down" ;
+            notifyTerminateStaleDialog( dlg ) ;
+            return ;
+        }
+
+        string transactionId ;
+        generateUuid( transactionId ) ;
+
+        std::shared_ptr<RIP> p = std::make_shared<RIP>( transactionId, dlg->getDialogId() ) ;
+        addRIP( orq, p ) ;
+
+        DR_LOG(log_info) << "SipDialogController::notifyRefreshDialog - created orq " << std::hex << (void *) orq;
+
+        STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_REQUESTS_OUT, {{"method", "INVITE"}})
+
+        //m_pClientController->route_event_inside_dialog( "{\"eventName\": \"refresh\"}",dlg->getTransactionId(), dlg->getDialogId() ) ;
     }
     void SipDialogController::notifyTerminateStaleDialog( std::shared_ptr<SipDialog> dlg, bool ackbye ) {
         nta_leg_t* leg = const_cast<nta_leg_t *>(dlg->getNtaLeg()) ;
         const char* reason = ackbye ? "SIP ;cause=200 ;text=\"ACK-BYE due to cancel race condition\"" : "SIP ;cause=200 ;text=\"Session timer expired\"";
         if( leg ) {
+            string routeUri ;
+            dlg->getRouteUri( routeUri ) ;
+            tport_t* tp = dlg->getTport() ; // borrowed pointer; do not unref
+
             nta_outgoing_t* orq = nta_outgoing_tcreate( leg, NULL, NULL,
-                                            NULL,
+                                            routeUri.empty() ? NULL : URL_STRING_MAKE(routeUri.c_str()),
                                             SIP_METHOD_BYE,
                                             NULL,
                                             SIPTAG_REASON_STR(reason),
+                                            TAG_IF(tp, NTATAG_TPORT(tp)),
                                             TAG_END() ) ;
             msg_t* m = nta_outgoing_getrequest(orq) ;    // adds a reference
             sip_t* sip = sip_object( m ) ;
@@ -2094,12 +2432,27 @@ namespace drachtio {
     }
         
     void SipDialogController::retransmitFinalResponse( nta_incoming_t* irq, tport_t* tp, std::shared_ptr<SipDialog> dlg) {
-        DR_LOG(log_debug) << "SipDialogController::retransmitFinalResponse irq:" << std::hex << (void*) irq;
-        incoming_retransmit_reply(irq, tp);
+        nta_incoming_t* currentIrq = dlg->getInviteIrq();
+        if (!currentIrq) {
+            DR_LOG(log_info) << "SipDialogController::retransmitFinalResponse - irq no longer valid, stopping retransmissions";
+            // We are inside the timerG callback -- doTimer already dequeued our entry
+            // and will delete it after we return. Just null out the handle.
+            dlg->clearTimerG();
+            // timerH is in a different queue, safe to remove
+            TimerEventHandle h = dlg->getTimerH();
+            if (h) {
+                m_pTQM->removeTimer(h, "timerH");
+                dlg->clearTimerH();
+            }
+            dlg->clearInviteIrq();
+            return;
+        }
+        DR_LOG(log_debug) << "SipDialogController::retransmitFinalResponse irq:" << std::hex << (void*) currentIrq;
+        incoming_retransmit_reply(currentIrq, tp);
 
         // set next timer
         uint32_t ms = dlg->bumpTimerG() ;
-        TimerEventHandle t = m_pTQM->addTimer("timerG", 
+        TimerEventHandle t = m_pTQM->addTimer("timerG",
             std::bind(&SipDialogController::retransmitFinalResponse, this, irq, tp, dlg), NULL, ms ) ;
         dlg->setTimerG(t) ;
     }
@@ -2121,18 +2474,35 @@ namespace drachtio {
         if (h) {
             dlg->clearTimerH();
         }
+        dlg->clearInviteIrq();
 
         IIP_Clear(m_invitesInProgress, leg);
 
+        if (!leg) {
+            DR_LOG(log_error) << "SipDialogController::endRetransmitFinalResponse - leg is null, cannot send BYE";
+            SD_Clear(m_dialogs, dlg->getDialogId());
+            return;
+        }
 
         // we never got the ACK, so now we should tear down the call by sending a BYE
         // TODO: also need to remove dialog from hash table
+        string routeUri ;
+        dlg->getRouteUri( routeUri ) ;
+        tport_t* dlgTp = dlg->getTport() ; // borrowed pointer; do not unref
+
         nta_outgoing_t* orq = nta_outgoing_tcreate( leg, NULL, NULL,
-                                NULL,
+                                routeUri.empty() ? NULL : URL_STRING_MAKE(routeUri.c_str()),
                                 SIP_METHOD_BYE,
                                 NULL,
                                 SIPTAG_REASON_STR("SIP ;cause=200 ;text=\"ACK timeout\""),
+                                TAG_IF(dlgTp, NTATAG_TPORT(dlgTp)),
                                 TAG_END() ) ;
+
+        if (!orq) {
+            DR_LOG(log_error) << "SipDialogController::endRetransmitFinalResponse - failed to create BYE orq";
+            SD_Clear(m_dialogs, leg);
+            return;
+        }
 
         msg_t* m = nta_outgoing_getrequest(orq) ;  // adds a reference
         sip_t* sip = sip_object( m ) ;
@@ -2158,14 +2528,14 @@ namespace drachtio {
     void SipDialogController::addIncomingRequestTransaction( nta_incoming_t* irq, const string& transactionId) {
         DR_LOG(log_debug) << "SipDialogController::addIncomingRequestTransaction - adding transactionId " << transactionId << " for irq:" << std::hex << (void*) irq;
         std::lock_guard<std::mutex> lock(m_mutex) ;
-        m_mapTransactionId2Irq.insert( mapTransactionId2Irq::value_type(transactionId, irq)) ;
+        m_mapTransactionId2Irq.emplace( transactionId, IrqEntry(irq) ) ;
     }
     bool SipDialogController::findIrqByTransactionId( const string& transactionId, nta_incoming_t*& irq ) {
         std::lock_guard<std::mutex> lock(m_mutex) ;
         mapTransactionId2Irq::iterator it = m_mapTransactionId2Irq.find( transactionId ) ;
         if( m_mapTransactionId2Irq.end() == it ) return false ;
-        irq = it->second ;
-        return true ;                       
+        irq = it->second.irq ;
+        return true ;
     }
     nta_incoming_t* SipDialogController::findAndRemoveTransactionIdForIncomingRequest( const string& transactionId ) {
         DR_LOG(log_debug) << "SipDialogController::findAndRemoveTransactionIdForIncomingRequest - searching transactionId " << transactionId ;
@@ -2173,7 +2543,7 @@ namespace drachtio {
         nta_incoming_t* irq = nullptr ;
         mapTransactionId2Irq::iterator it = m_mapTransactionId2Irq.find( transactionId ) ;
         if( m_mapTransactionId2Irq.end() != it ) {
-            irq = it->second ;
+            irq = it->second.irq ;
             m_mapTransactionId2Irq.erase( it ) ;
         }
         else {
@@ -2183,14 +2553,33 @@ namespace drachtio {
         return irq ;
     }
     void SipDialogController::clearDanglingIncomingRequests(std::vector<std::string> txnIds) {
-        auto count = txnIds.size();
         for (const std::string& txnId : txnIds) {
-            auto* irq = findAndRemoveTransactionIdForIncomingRequest(txnId);
-            DR_LOG(log_info) << "SipDialogController::clearDanglingIncomingRequests txn / irq: " << txnId << std::hex << " : " << (void *) irq;
-            m_pController->getClientController()->removeNetTransaction(txnId);
-            if (irq != nullptr) {
-                nta_incoming_destroy(irq);
+            nta_incoming_t* irq = nullptr;
+            if (findIrqByTransactionId(txnId, irq)) {
+                if (nta_incoming_method(irq) == sip_method_invite) {
+                    // A re-INVITE must not outlive its dialog: late 2xx/ACK or PRACK needs the leg.
+                    findAndRemoveTransactionIdForIncomingRequest(txnId);
+                    m_pController->getClientController()->removeNetTransaction(txnId);
+                    nta_incoming_destroy(irq);
+                    continue;
+                }
+                // Dialog lifetime is not transaction lifetime. In particular, a final REFER NOTIFY
+                // may be followed immediately by BYE while the app is still responding to NOTIFY.
+                // Destroying its unanswered irq here would generate a spurious 500. Keep it routable
+                // for the same bounded interval as BYE; a normal response removes it from the map.
+                // Capture only the transaction ID, never an irq that the app may free in the meantime.
+                DR_LOG(log_debug) << "SipDialogController::clearDanglingIncomingRequests - deferring irq, txn " << txnId;
+                m_pTQM->addTimer("general-sip",
+                    std::bind(&SipDialogController::timeoutIncomingRequest, this, txnId), NULL, 32000);
             }
+        }
+    }
+    void SipDialogController::timeoutIncomingRequest(string transactionId) {
+        nta_incoming_t* irq = findAndRemoveTransactionIdForIncomingRequest(transactionId);
+        if (irq) {
+            DR_LOG(log_warning) << "SipDialogController::timeoutIncomingRequest - destroying orphaned irq, txn " << transactionId;
+            m_pController->getClientController()->removeNetTransaction(transactionId);
+            nta_incoming_destroy(irq);
         }
     }
     void SipDialogController::clearSipTimers(std::shared_ptr<SipDialog>& dlg) {
@@ -2202,9 +2591,10 @@ namespace drachtio {
         }
         h = dlg->getTimerH() ;
         if( h ) {
-            m_pTQM->removeTimer( h, "timerH"); 
+            m_pTQM->removeTimer( h, "timerH");
             dlg->clearTimerH();
         }
+        dlg->clearInviteIrq();
     }
 
     bool SipDialogController::stopTimerD(nta_outgoing_t* invite) {
@@ -2309,7 +2699,12 @@ namespace drachtio {
             for (const auto& pair : m_mapOrq2RIP) {
                 nta_outgoing_t* orq = pair.first;
                 std::shared_ptr<RIP> p = pair.second;
-                DR_LOG(log_debug) << "    orq: " << std::hex << (void *) orq << " dialog id " << p->getDialogId() << " txn id " << p->getTransactionId();
+                sip_time_t age = sip_now() - p->getCreated();
+                DR_LOG(log_debug) << "    orq: " << std::hex << (void *) orq
+                    << " dialogId: " << p->getDialogId()
+                    << " txnId: " << p->getTransactionId()
+                    << " created: " << formatSipTime(p->getCreated())
+                    << " alive: " << std::dec << age << "s";
             }
         }
     }
@@ -2322,11 +2717,28 @@ namespace drachtio {
         IIP_Log(m_invitesInProgress, bDetail);
         SD_Log(m_dialogs, bDetail);
 
-        std::lock_guard<std::mutex> lock(m_mutex) ;
-        DR_LOG(bDetail ? log_info : log_debug) << "m_mapTransactionId2Irq size:                                     " << m_mapTransactionId2Irq.size()  ;
-        DR_LOG(bDetail ? log_info : log_debug) << "number of outgoing transactions held for timerD:                 " << m_timerDHandler.countTimerD()  ;
-        DR_LOG(bDetail ? log_info : log_debug) << "number of outgoing transactions waiting for ACK from app:        " << m_timerDHandler.countPending()  ;
-        logRIP(bDetail);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex) ;
+            DR_LOG(bDetail ? log_info : log_debug) << "m_mapTransactionId2Irq size:                                     " << m_mapTransactionId2Irq.size()  ;
+            if (bDetail) {
+                int count = 0;
+                for (const auto& kv : m_mapTransactionId2Irq) {
+                    const char* method = nta_incoming_method_name(kv.second.irq);
+                    sip_time_t age = sip_now() - kv.second.created;
+                    DR_LOG(log_info) << "    txnId: " << kv.first
+                        << " method: " << (method ? method : "unknown")
+                        << " created: " << formatSipTime(kv.second.created)
+                        << " alive: " << age << "s";
+                    if (++count >= 50) {
+                        DR_LOG(log_info) << "    ... and " << (m_mapTransactionId2Irq.size() - 50) << " more";
+                        break;
+                    }
+                }
+            }
+            DR_LOG(bDetail ? log_info : log_debug) << "number of outgoing transactions held for timerD:                 " << m_timerDHandler.countTimerD()  ;
+            DR_LOG(bDetail ? log_info : log_debug) << "number of outgoing transactions waiting for ACK from app:        " << m_timerDHandler.countPending()  ;
+            logRIP(bDetail);
+        }
         m_pTQM->logQueueSizes() ;
 
         // stats
@@ -2337,6 +2749,112 @@ namespace drachtio {
             STATS_GAUGE_SET_NOCHECK(STATS_GAUGE_STABLE_DIALOGS, nUas, {{"type", "inbound"}})
             STATS_GAUGE_SET_NOCHECK(STATS_GAUGE_STABLE_DIALOGS, nUac, {{"type", "outbound"}})
         }
+
+        if (bDetail) {
+            logLeakReport();
+        }
+    }
+
+    void SipDialogController::logLeakReport() {
+        DR_LOG(log_info) << "=== LEAK DETECTION REPORT ===" ;
+
+        sip_time_t now = sip_now();
+
+        // 1. Orphaned client dialogs: in ClientController m_mapDialogs but not in StableDialogs
+        {
+            std::vector<std::string> clientDialogIds;
+            m_pClientController->getDialogIds(clientDialogIds);
+            int orphanCount = 0;
+            for (const auto& dialogId : clientDialogIds) {
+                std::shared_ptr<SipDialog> dlg;
+                if (!SD_FindByDialogId(m_dialogs, dialogId, dlg)) {
+                    if (orphanCount < 50) {
+                        DR_LOG(log_warning) << "  ORPHAN client dialog (not in StableDialogs): " << dialogId;
+                    }
+                    orphanCount++;
+                }
+            }
+            DR_LOG(log_info) << "Client dialogs: " << clientDialogIds.size()
+                << " total, " << orphanCount << " orphaned (not in StableDialogs)";
+        }
+
+        // 2. Orphaned RIPs: dialog no longer exists in StableDialogs
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            int orphanCount = 0;
+            int totalWithDialog = 0;
+            for (const auto& pair : m_mapOrq2RIP) {
+                std::shared_ptr<RIP> rip = pair.second;
+                if (!rip->getDialogId().empty()) {
+                    totalWithDialog++;
+                    std::shared_ptr<SipDialog> dlg;
+                    if (!SD_FindByDialogId(m_dialogs, rip->getDialogId(), dlg)) {
+                        if (orphanCount < 50) {
+                            sip_time_t age = now - rip->getCreated();
+                            DR_LOG(log_warning) << "  ORPHAN RIP (dialog gone): "
+                                << " dialogId: " << rip->getDialogId()
+                                << " txnId: " << rip->getTransactionId()
+                                << " created: " << formatSipTime(rip->getCreated())
+                                << " alive: " << age << "s";
+                        }
+                        orphanCount++;
+                    }
+                }
+            }
+            DR_LOG(log_info) << "RIPs: " << m_mapOrq2RIP.size()
+                << " total, " << totalWithDialog << " with dialogId, "
+                << orphanCount << " orphaned (dialog gone)";
+        }
+
+        // 3. Orphaned net transactions: not in m_mapTransactionId2Irq and not in invites-in-progress
+        {
+            std::vector<std::string> netTxnIds;
+            m_pClientController->getNetTransactionIds(netTxnIds);
+            int orphanCount = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (const auto& txnId : netTxnIds) {
+                    if (m_mapTransactionId2Irq.find(txnId) != m_mapTransactionId2Irq.end()) continue;
+                    std::shared_ptr<IIP> iip;
+                    if (IIP_FindByTransactionId(m_invitesInProgress, txnId, iip)) continue;
+                    string method;
+                    if (m_pController->getPendingRequestController()->getMethodForRequest(txnId, method)) continue;
+                    if (orphanCount < 50) {
+                        DR_LOG(log_warning) << "  ORPHAN net transaction (no irq, iip, or pending request): " << txnId;
+                    }
+                    orphanCount++;
+                }
+            }
+            DR_LOG(log_info) << "Net transactions: " << netTxnIds.size()
+                << " total, " << orphanCount << " orphaned (no matching irq, iip, or pending request)";
+        }
+
+        // 4. Orphaned irqs: in m_mapTransactionId2Irq but no net transaction in ClientController
+        {
+            std::vector<std::string> netTxnIds;
+            m_pClientController->getNetTransactionIds(netTxnIds);
+            std::unordered_set<std::string> netTxnSet(netTxnIds.begin(), netTxnIds.end());
+
+            std::lock_guard<std::mutex> lock(m_mutex);
+            int orphanCount = 0;
+            for (const auto& kv : m_mapTransactionId2Irq) {
+                if (netTxnSet.find(kv.first) == netTxnSet.end()) {
+                    if (orphanCount < 50) {
+                        const char* method = nta_incoming_method_name(kv.second.irq);
+                        sip_time_t age = now - kv.second.created;
+                        DR_LOG(log_warning) << "  ORPHAN irq (no net transaction): txnId: " << kv.first
+                            << " method: " << (method ? method : "unknown")
+                            << " created: " << formatSipTime(kv.second.created)
+                            << " alive: " << age << "s";
+                    }
+                    orphanCount++;
+                }
+            }
+            DR_LOG(log_info) << "Irqs: " << m_mapTransactionId2Irq.size()
+                << " total, " << orphanCount << " orphaned (no net transaction)";
+        }
+
+        DR_LOG(log_info) << "=== END LEAK REPORT ===" ;
     }
 
 }
